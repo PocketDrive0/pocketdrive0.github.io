@@ -69,7 +69,9 @@ async function subKey(secret: Bytes, info: string): Promise<CryptoKey> {
 
 // ---------- master key ----------
 export interface Keys { kid: string, index: CryptoKey, meta: CryptoKey, local: CryptoKey }
-export interface KeyRecord { v: 1, kid: string, i: number, s: string, p: string, r: string }
+/** `e` counts the changes of the lock, so that an older lock can never pass for the newest one. */
+export interface KeyRecord { v: 1, kid: string, i: number, s: string, p: string, r: string, e?: number }
+export const epoch = (r: KeyRecord) => r.e ?? 0
 
 async function keysFrom(master: Bytes): Promise<Keys> {
   const base = await crypto.subtle.importKey('raw', master, 'HKDF', false, ['deriveBits'])
@@ -107,7 +109,7 @@ export async function changePassword(r: KeyRecord, old: { password: string } | {
   const salt = rand(16)
   const p = b64(await seal(await passwordKey(password, salt, iterations), 'master', master))
   master.fill(0)
-  return { ...r, i: iterations, s: b64(salt), p }
+  return { ...r, i: iterations, s: b64(salt), p, e: epoch(r) + 1 }
 }
 
 /** Replaces a lost or leaked recovery key. Needs the password. */
@@ -116,7 +118,7 @@ export async function changeRecoveryKey(r: KeyRecord, password: string): Promise
   const code = rand(20)
   const box = b64(await seal(await subKey(code, 'recovery'), 'master', master))
   master.fill(0)
-  return { record: { ...r, r: box }, recoveryKey: showCode(code) }
+  return { record: { ...r, r: box, e: epoch(r) + 1 }, recoveryKey: showCode(code) }
 }
 
 // ---------- recovery key: 160 random bits as 8 groups of 4 letters or digits ----------

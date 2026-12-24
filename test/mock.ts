@@ -1,5 +1,6 @@
 // Browser side of the stand-in for Telegram (see fake.ts and server.mjs). Only in the automated test build, never in the real page.
 import type { connectTelegram, Note, Transport } from '../src/telegram.ts'
+import { tl } from '@mtcute/web'
 import { SessionEnded } from '../src/telegram.ts'
 
 let line: (up: boolean) => void = () => {}
@@ -12,13 +13,16 @@ async function post(path: string, body?: BodyInit, signal?: AbortSignal) {
       await new Promise(ok => setTimeout(ok, 500)) // like the real library: wait for the line, never give up
     }
   }
-  if (!r.ok) throw new Error(await r.text())
+  if (!r.ok) {
+    const t = await r.text()
+    throw /^FLOOD_/.test(t) ? tl.RpcError.fromTl({ _: 'mt_rpc_error', errorCode: 420, errorMessage: t }) : new Error(t) // as the real library does
+  }
   return r
 }
 export const connectMock: typeof connectTelegram = async (login, ui) => {
   line = up => ui.onLine(up)
   if (!login.session) ui.onQr('tg://login?token=mock')
-  const { exists, session } = await (await post('hello', JSON.stringify({ hash: login.apiHash, session: login.session }))).json() as { exists: boolean, session: string | null }
+  const { exists, session } = await (await post('hello', JSON.stringify({ hash: login.apiHash, session: login.session, places: login.places }))).json() as { exists: boolean, session: string | null }
   if (!session) throw new SessionEnded()
   let ready = exists, last = Number(await (await post('last')).text()), sentAt = -1e9
   const cbs: ((n: Note) => void)[] = []
@@ -39,6 +43,12 @@ export const connectMock: typeof connectTelegram = async (login, ui) => {
     history: async (ch, r) => await (await post(`history?ch=${ch}&after=${r.after ?? 0}&before=${r.before ?? 1e15}`)).json() as Note[],
     onNote: (c) => { cbs.push(c) },
     remove: async (ch, ids) => { await post(`remove?ch=${ch}`, JSON.stringify(ids)) },
+    outsiders: async () => {
+      const wait = Number(await (await post('pause')).text())
+      if (wait) ui.onWait(wait)
+      return Number(await (await post('outsiders')).text())
+    },
+    places: () => ({ files: { id: 11, hash: '111' }, index: { id: 22, hash: '222' } }),
     session: async () => session,
     close: async () => {},
     logout: async () => { await post('logout', session) },

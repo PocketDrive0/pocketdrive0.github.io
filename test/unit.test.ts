@@ -285,7 +285,7 @@ describe('several devices', () => {
   test('damaged cache or snapshot: falls back, loses nothing', async () => {
     const { tg, disk, drive } = await setup()
     for (let i = 0; i < 230; i++) await drive.mkdir(`d${i}`)
-    await new Promise(r => setTimeout(r, 1700)) // the cache is written with a delay
+    for (let i = 0; i < 100 && !disk.has('drive'); i++) await new Promise(r => setTimeout(r, 100)) // the cache is written with a delay
     const c = disk.get('drive') as { box: string }
     disk.set('drive', { ...c, box: `${c.box.slice(0, 50)}AAAA${c.box.slice(54)}` })
     assert.equal(shape(await join(tg, disk)), shape(drive))

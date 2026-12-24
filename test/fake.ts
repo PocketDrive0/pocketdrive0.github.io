@@ -18,6 +18,8 @@ export class FakeTelegram {
   /** Skip some numbers, as if messages had been deleted. */
   gaps = false
   reads = 0
+  /** Other people in the channels. */
+  outsiders = 0
   private listeners = new Set<(n: Note) => void>()
 
   putPart(f: string, i: number, total: number, big: boolean, b: Bytes) {
@@ -101,6 +103,8 @@ export class FakeTelegram {
       history: (ch, r) => go('history', () => this.history(ch, r.after, r.before)),
       onNote: (cb) => { this.listeners.add((n) => { if (!this.deaf.has(me)) cb(n) }) },
       remove: (ch, ids) => go('remove', () => this.remove(ch, ids)),
+      outsiders: async () => this.outsiders,
+      places: () => undefined,
       session: async () => 'fake-session',
       close: async () => {},
       logout: async () => {},

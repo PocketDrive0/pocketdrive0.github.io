@@ -9,7 +9,7 @@ import { serve } from './server.mjs'
 
 const [dist, media, work] = process.argv.slice(2), only = process.argv[5]?.split(',')
 let failed = 0, port = 9600 + Number(process.env.PORT_SHIFT ?? 0) // lets several runs work side by side
-const PW = 'correct horse battery', OTHER = 'another password 2'
+const PW = 'correct horse battery staple', OTHER = 'marble window under seven rivers'
 const jitter = (spikes = 0) => () => 80 + Math.random() * 150 + (Math.random() < spikes ? 1500 + Math.random() * 1000 : 0)
 
 async function scenario(name, net, job, devices = 1) {
@@ -299,8 +299,8 @@ await Promise.all([
     await b.click('Log in with QR code')
     await b.click('I forgot the password but have the recovery key')
     await b.type('Recovery key', code.toLowerCase())
-    await b.field('New Drive password', 'third password 33')
-    await b.field('New password again', 'third password 33')
+    await b.field('New Drive password', 'seven quiet lanterns drift north')
+    await b.field('New password again', 'seven quiet lanterns drift north')
     await b.click('Open')
     check('recovery key opens and sets a new password', await until(() => b.js('!!window.pdTest')))
     // Edge remembers what is typed into ordinary fields. Type for real, then look.
@@ -316,7 +316,7 @@ await Promise.all([
     await sleep(1500)
     await b.close()
     await sleep(1800)
-    const d = onDisk(profile.replace(/_0$/, '_1'), [['recovery key', code.toLowerCase()], ['recovery key', code], ['name', 'TypedNameQzx7'], ['search', 'typednameqz'], ['password', 'third password 33']])
+    const d = onDisk(profile.replace(/_0$/, '_1'), [['recovery key', code.toLowerCase()], ['recovery key', code], ['name', 'TypedNameQzx7'], ['search', 'typednameqz'], ['password', 'seven quiet lanterns drift north']])
     check('Edge keeps nothing that was typed', !d.hits.length, `${d.n} files ${d.hits.join('; ')}`)
   }, 2),
   scenario('lock by itself', {}, async ({ st, check, a, b }) => {

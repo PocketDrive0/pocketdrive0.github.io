@@ -5,13 +5,13 @@ import { Drive } from '../drive.ts'
 import type { Local } from '../local.ts'
 import { memoryLocal } from '../local.ts'
 import type { LoginUi, Transport } from '../telegram.ts'
-import { connectTelegram, errText, SessionEnded } from '../telegram.ts'
+import { PASSWORD_MIN, weak } from '../password.ts'
+import { connectTelegram, errText, SessionEnded, waitOf } from '../telegram.ts'
 import { forgetVault, hasVault, openVault, saveVault } from '../vault.ts'
 import type { Kid } from './dom.ts'
-import { button, confirmBox, h, line, many, num } from './dom.ts'
+import { button, clockAt, confirmBox, duration, h, line, num, toast } from './dom.ts'
 
 export interface Session { tx: Transport, drive: Drive, local: Local, guest: boolean }
-export const PASSWORD_MIN = 10
 const connect: typeof connectTelegram = async (l, ui) =>
   (import.meta.env.VITE_MOCK ? (await import('../../test/mock.ts')).connectMock : connectTelegram)(l, ui)
 
@@ -23,8 +23,10 @@ export const explain = (e: unknown): string => {
   const t = errText(e)
   if (LOGIN_ERRORS[t]) return LOGIN_ERRORS[t]
   if (/NotReadable|NotFoundError/.test((e as Error)?.name ?? '')) return 'The file on your PC can no longer be read. Was it moved or deleted?'
-  const m = /^FLOOD_(?:PREMIUM_)?WAIT_(\d+)/.exec(t)
-  return m ? `Telegram asks to wait ${many(Number(m[1]), 'second')}` : t
+  // The parts of the page have new names after an update, and this window still knows the old ones.
+  if (/dynamically imported module|importing a module script/i.test(t)) return 'PocketDrive has been updated. Reload the page, then this works again.'
+  const wait = waitOf(e)
+  return !wait ? t : `Telegram asks to wait ${duration(wait)}${wait < 60 ? '' : `, until ${clockAt(Date.now() + wait * 1000)}. Trying earlier does not help`}.`
 }
 
 class Screen {
@@ -55,7 +57,20 @@ export function signIn(root: HTMLElement, disk: Local, onLine: (up: boolean) => 
   const s = new Screen()
   root.replaceChildren(s.el)
   return new Promise((done) => {
-    const base = { onStatus: (t: string) => s.say(t), onLine }
+    let quiet = 0
+    const base = {
+      onLine,
+      onStatus(t: string) {
+        if (document.getElementById('qr')) s.show('The QR code worked', h('p', { class: 'soft' }, 'Please leave this page open for a moment.'))
+        s.say(t)
+      },
+      onWait(sec: number) {
+        if (sec < 10) return
+        const t = `Telegram asks to wait ${duration(sec)}${sec < 60 ? '' : `, until ${clockAt(Date.now() + sec * 1000)}`}. It continues by itself, please leave this page open.`
+        if (s.el.isConnected) s.say(t)
+        else if (Date.now() > quiet) { quiet = Date.now() + sec * 1000; toast(t, { label: 'OK', run: () => {} }, sec * 1000) }
+      },
+    }
 
     async function saved() {
       const pw = field('Drive password')
@@ -68,7 +83,11 @@ export function signIn(root: HTMLElement, disk: Local, onLine: (up: boolean) => 
           const login = await openVault(disk, word)
           tx = await connect(login, { ...base, onQr: () => {}, askPassword: async () => { throw new SessionEnded() } })
           s.say('Getting the file list...')
-          try { done({ tx, drive: await Drive.open(tx, disk, { password: word }), local: disk, guest: false }) } catch (e) {
+          try {
+            const drive = await Drive.open(tx, disk, { password: word }), places = tx.places()
+            if (places && JSON.stringify(places) !== JSON.stringify(login.places)) void saveVault(disk, word, { ...login, places }).catch(() => {})
+            done({ tx, drive, local: disk, guest: false })
+          } catch (e) {
             if (!(e instanceof CannotOpen)) throw e
             changedElsewhere(tx, login)
           }
@@ -80,7 +99,7 @@ export function signIn(root: HTMLElement, disk: Local, onLine: (up: boolean) => 
           }
         }
       }, pw.el), button('Remove the login from this PC', null, async () => {
-        if (!await confirmBox('Remove the login?', ['The login and the copy of the file list are deleted from this PC. The files on Telegram stay. You need the QR code to get in again.'], 'Remove', true)) return
+        if (!await confirmBox('Remove the login?', ['The login and the copy of the file list are deleted from this PC. The files on Telegram stay. You need the QR code to get in again.', ' To end this login at Telegram as well, open Telegram on your phone, go to Settings, then Devices, and end "PocketDrive (web)".'], 'Remove', true)) return
         await forgetVault(disk)
         await Drive.forgetLocal(disk)
         first()
@@ -94,31 +113,35 @@ export function signIn(root: HTMLElement, disk: Local, onLine: (up: boolean) => 
         pw.input.value = ''
         try {
           const drive = await Drive.open(tx, disk, { password: word })
-          await saveVault(disk, word, login)
+          await saveVault(disk, word, { ...login, places: tx.places() })
           done({ tx, drive, local: disk, guest: false })
         } catch (e) { s.say(e instanceof CannotOpen ? 'This password is not right' : explain(e), 'bad') }
       }, pw.el))
     }
 
-    function first(why = notice) {
+    function first(why = notice, was = { id: '', hash: '', keep: false }) {
       const id = plain('api_id', true), hash = field('api_hash')
       const keep = h('input', { type: 'checkbox' })
       s.show('Log in with Telegram', h('p', { class: 'soft' }, 'Get your own api_id and api_hash at ', h('a', { href: 'https://my.telegram.org/apps', target: '_blank', rel: 'noopener noreferrer' }, 'my.telegram.org'), '. They go straight from this browser to Telegram and nowhere else.'),
         form('Log in with QR code', async () => {
           const apiId = Number(id.input.value.trim()), apiHash = hash.input.value.trim()
           if (!Number.isInteger(apiId) || apiId <= 0 || !/^[0-9a-f]{32}$/i.test(apiHash)) return s.say('api_id is a number, and api_hash has 32 characters', 'bad')
+          let tx: Transport | undefined
           try {
             s.say('Connecting to Telegram...')
-            const tx = await connect({ apiId, apiHash }, { ...base, onQr: showQr, askPassword: twoStep })
+            tx = await connect({ apiId, apiHash }, { ...base, onQr: showQr, askPassword: twoStep })
             const local = keep.checked ? disk : memoryLocal() // on someone else's PC nothing is written, not even encrypted
-            const finish = async (drive: Drive, password: string) => {
-              if (keep.checked) await saveVault(disk, password, { apiId, apiHash, session: await tx.session() })
-              return { tx, drive, local, guest: !keep.checked }
+            const on = tx, finish = async (drive: Drive, password: string) => {
+              if (keep.checked) await saveVault(disk, password, { apiId, apiHash, session: await on.session(), places: on.places() })
+              return { tx: on, drive, local, guest: !keep.checked }
             }
-            if (await Drive.exists(tx)) open(tx, local, finish)
-            else create(tx, local, finish)
-          } catch (e) { first(); s.say(`Login failed: ${explain(e)}`, 'bad') }
+            if (await Drive.exists(on)) open(on, local, finish)
+            else create(on, local, finish)
+          } catch (e) { await tx?.logout().catch(() => {}); first(undefined, { id: String(apiId), hash: apiHash, keep: keep.checked }); s.say(`Login failed: ${explain(e)}`, 'bad') }
         }, id.el, hash.el, h('label', { class: 'tick' }, keep, h('span', {}, 'Keep me logged in on this PC', h('small', {}, 'Locked with your password, so no QR code is needed next time. Leave this off on a PC that is not yours.')))))
+      id.input.value = was.id
+      hash.input.value = was.hash
+      keep.checked = was.keep
       if (why) s.say(why, 'warn')
     }
     function showQr(url: string) {
@@ -150,7 +173,7 @@ export function signIn(root: HTMLElement, disk: Local, onLine: (up: boolean) => 
       }, pw.el), button('I forgot the password but have the recovery key', null, () => recover(tx, local, finish), 'link'))
     }
     function recover(tx: Transport, local: Local, finish: Finish) {
-      const key = plain('Recovery key'), a = field('New Drive password', `At least ${num(PASSWORD_MIN)} characters`), b = field('New password again')
+      const key = plain('Recovery key'), a = field('New Drive password', `At least ${num(PASSWORD_MIN)} characters. Four or more words that do not belong together are good.`), b = field('New password again')
       s.show('Open with the recovery key', form('Open', async () => {
         const bad = weak(a.input.value, b.input.value)
         if (bad) return s.say(bad, 'bad')
@@ -164,7 +187,7 @@ export function signIn(root: HTMLElement, disk: Local, onLine: (up: boolean) => 
       }, key.el, a.el, b.el), button('Back', null, () => open(tx, local, finish), 'link'))
     }
     function create(tx: Transport, local: Local, finish: Finish) {
-      const a = field('Drive password', `At least ${num(PASSWORD_MIN)} characters. Do not use your Telegram password.`), b = field('Password again')
+      const a = field('Drive password', `At least ${num(PASSWORD_MIN)} characters. Four or more words that do not belong together are good. Do not use your Telegram password.`), b = field('Password again')
       s.show('Create a new drive', h('p', { class: 'soft' }, 'There is no drive in this Telegram account yet. If there should be one, stop here: you may have logged in with another account.'), form('Create new drive', async () => {
         const bad = weak(a.input.value, b.input.value)
         if (bad) return s.say(bad, 'bad')
@@ -183,10 +206,8 @@ export function signIn(root: HTMLElement, disk: Local, onLine: (up: boolean) => 
     void hasVault(disk).then(yes => yes ? saved() : first())
   })
 }
-export const weak = (a: string, b: string): string | undefined =>
-  a.length < PASSWORD_MIN ? `The password needs at least ${num(PASSWORD_MIN)} characters` : a !== b ? 'The two passwords are not the same' : undefined
 export const keyNote = () => h('p', {}, 'If you forget the password, this is the ', h('strong', {}, 'only way'), ' to open your files. It will not be shown again. Keep it on paper or in a password manager.')
 export const copyKey = (key: string) => {
-  const b = button('Copy', null, () => void navigator.clipboard.writeText(key).then(() => { b.lastElementChild!.textContent = 'Copied' }, () => getSelection()?.selectAllChildren(document.getElementById('recovery')!)), 'wide')
+  const b = button('Copy', null, () => void navigator.clipboard.writeText(key).then(() => { b.lastElementChild!.textContent = 'Copied. Save it, then clear the clipboard.' }, () => getSelection()?.selectAllChildren(document.getElementById('recovery')!)), 'wide')
   return b
 }

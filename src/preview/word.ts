@@ -24,7 +24,8 @@ export const word: Preview = async (d, box, ui) => {
     e.preventDefault()
     root.getElementById(decodeURIComponent(a.getAttribute('href')!.slice(1)))?.scrollIntoView({ block: 'start' })
   })
-  box.append(host)
+  // The styles come from the file. The frame around it keeps them from drawing over the rest of the window.
+  box.append(h('div', { class: 'sealed' }, host))
   const page = root.querySelector('section.docx') as HTMLElement | null, first = Math.min(1, (box.clientWidth - 24) / (page?.offsetWidth || 1))
   let zoom = first
   const set = (z: number) => { zoom = Math.max(0.2, Math.min(5, z)); host.style.zoom = String(zoom) }

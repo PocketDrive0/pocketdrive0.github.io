@@ -36,13 +36,33 @@ if (stage === 'serve') {
 } else if (stage === 'login') {
   fs.writeFileSync(PW, crypto.randomBytes(18).toString('base64url'))
   for (const d of [down, src]) fs.mkdirSync(d, { recursive: true })
-  const a = await start(A)
+  // REUSE: the window is open already with an older build. What the person typed moves over in memory, it is never printed or written.
+  const again = process.env.REUSE === '1' && await attach({ port: A, match: '5181', preload: NET }).then(ready).catch(() => undefined)
+  const a = again || await start(A)
   const keep = p => p.js(`document.querySelector('input[type=checkbox]').checked=true`)
+  if (again) {
+    const typed = await a.js(`(()=>{const i=document.querySelector('.gate .line'),h=document.querySelector('.gate input[type=password]');return i&&h?[i.textContent,h.value]:null})()`)
+    await a.call('Page.navigate', { url: 'about:blank' })
+    await sleep(400)
+    await a.call('Page.navigate', { url: URL_ })
+    await wait(() => a.js(`!!document.querySelector('input[type=checkbox]')`), 8000)
+    if (typed?.[0] && typed[1]) { await a.field('api_id', typed[0]); await a.field('api_hash', typed[1]) }
+    console.log('the window was used again, what was typed is', typed?.[0] && typed[1] ? 'still there' : 'gone')
+  }
   await keep(a)
   await title(a, solo ? 'Test window: log in with your QR code' : 'Window 1 of 2: log in with your QR code')
   if (dry) { await a.field('api_id', '1'); await a.field('api_hash', '0'.repeat(32)); await a.click('Log in with QR code') }
-  const past = p => wait(() => p.js(`[...document.querySelectorAll('h1')].some(h=>/Create a new drive|Your drive was found/.test(h.textContent))`), 3 * 3600_000, 700)
+  let told = '', pressed = 0
+  /** Waits for the person. When Telegram asks to wait, the button is pressed again as soon as the time is over. */
+  const past = p => wait(async () => {
+    if (p.closed) { console.log('the test window was closed'); process.exit(3) }
+    const s = await p.js(`(()=>{const t=document.querySelector('.status')?.textContent??'';return {failed:/Login failed/.test(t)?t:'',wait:window.pdWait}})()`)
+    if (s.failed && s.failed !== told) { told = s.failed; console.log(told, JSON.stringify(s.wait ?? {})) }
+    if (s.failed && s.wait && pressed < 4 && Date.now() > s.wait.until + 5000) { pressed++; await p.js('delete window.pdWait'); await p.click('Log in with QR code') }
+    return p.js(`[...document.querySelectorAll('h1')].some(h=>/Create a new drive|Your drive was found/.test(h.textContent))`)
+  }, 3 * 3600_000, 700)
   if (!await past(a)) throw new Error('window A: no login')
+  if (!dry) console.log('asked of Telegram during the login:', JSON.stringify(await a.js('window.pdCalls')))
   console.log('A logged in')
   const fresh = await a.js(`/Create a new drive/.test(document.querySelector('h1').textContent)`)
   if (!fresh) throw new Error('these test channels already exist, build with another VITE_AUTO number')
@@ -78,6 +98,8 @@ if (stage === 'serve') {
   let b = solo ? undefined : await join(B), two = solo ? [a] : [a, b]
   if (process.env.RELOAD) {
     await Promise.all(two.map(async (p) => {
+      await p.call('Network.enable')
+      await p.call('Network.setCacheDisabled', { cacheDisabled: true }) // the newest build, not a remembered one
       await p.call('Page.navigate', { url: 'about:blank' })
       await sleep(300)
       await p.call('Page.navigate', { url: URL_ })
@@ -265,13 +287,14 @@ if (stage === 'serve') {
       await a.call('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
       await home(a)
       await count()
+      const n0 = await files(a), d0 = await documents()
       const name = f => path.basename(f), album = ['photo1.jpg', 'photo2.jpg', 'transparent.png', 'web.webp', 'moving.gif'].map(n => `${media}/album/${n}`)
       let t = Date.now()
       await a.file([...album, ...['live.pdf', 'live.mp4', 'live.srt'].map(n => `${media}/${n}`)], 0)
       await quiet(a, 200000)
-      check('everything arrives', await files(a) === 8, `${((Date.now() - t) / 1000).toFixed(0)} s`)
+      check('everything arrives', await files(a) === n0 + 8, `${((Date.now() - t) / 1000).toFixed(0)} s`)
       check('each with a small picture, except the text file', await wait(async () => await pics() === 7, 5000), `${await pics()}`)
-      check('one document per file', await documents() === 8)
+      check('one document per file', await documents() === d0 + 8)
       for (const f of ['photo1.jpg', 'live.pdf']) {
         await clickRow(a, f)
         await a.click('Download')
@@ -279,9 +302,9 @@ if (stage === 'serve') {
         check(`${f} comes back exactly, although its picture travels with it`, g && sha(g) === sha([...album, `${media}/live.pdf`].find(x => name(x) === f)))
       }
       await dropFiles(a, { x: 620, y: 420 }, [`${media}/few`])
-      await wait(async () => await files(a) >= 48, 90000)
+      await wait(async () => await files(a) >= n0 + 48, 90000)
       await quiet(a, 90000)
-      check('a folder with 40 photos', await files(a) === 48, `Telegram said slow down: ${await waits()}`)
+      check('a folder with 40 photos', await files(a) === n0 + 48, `Telegram said slow down: ${await waits()}`)
       // Like another PC: nothing on this disk, so all the small pictures have to come from Telegram.
       await sleep(1800)
       await a.js(`new Promise((r,j)=>{const q=indexedDB.open('pocketdrive');q.onsuccess=()=>{const s=q.result.transaction('kv','readwrite'),o=s.objectStore('kv'),k=o.getAllKeys();k.onsuccess=()=>k.result.filter(x=>String(x).startsWith('th:')).forEach(x=>o.delete(x));s.oncomplete=()=>r();s.onerror=j}})`)
@@ -293,7 +316,7 @@ if (stage === 'serve') {
       check('small pictures come from Telegram', await wait(async () => await pics() === 7, 20000, 40), `${await pics()}`)
       if (!await a.js(`!!document.querySelector('.list.tiles')`)) await a.click('Show as pictures')
       t = Date.now()
-      await a.js(`(()=>{const d=window.pdTest.drive.tree;window.pdTest.view.go({k:'dir',id:d.list('root').find(i=>d.isDir(i))})})()`)
+      await a.js(`(()=>{const d=window.pdTest.drive.tree;window.pdTest.view.go({k:'dir',id:d.list('root').find(i=>d.items.get(i).n==='few')})})()`)
       check('a full screen of tiles', await wait(async () => await pics() === await rows() && await rows() >= 20, 30000, 40), `${await rows()} in ${Date.now() - t} ms, slow down: ${await waits()}`)
       await home(a)
       // a photo
@@ -322,7 +345,7 @@ if (stage === 'serve') {
       check('video plays', await wait(() => video('v.currentTime>0.1&&v.videoWidth===1280'), 40000, 40), `${Date.now() - t} ms`)
       check('subtitles', await wait(() => video(`v.textTracks[0]?.activeCues?.[0]?.text.startsWith('বাংলা subtitle')`), 15000))
       const steps = []
-      for (const f of [0.8, 0.3]) {
+      for (const f of [0.8, 0.12]) {
         t = Date.now()
         await a.js(`(()=>{const r=document.querySelector('.seek');r.value=${f}*r.max;r.dispatchEvent(new Event('input'));r.dispatchEvent(new Event('change'))})()`)
         await wait(() => video(`!v.seeking&&Math.abs(v.currentTime/v.duration-${f})<0.05`), 30000, 40)
@@ -344,7 +367,8 @@ if (stage === 'serve') {
       const h = await a.js(`window.pdTest.drive.check().then(r=>[r.missing.length,r.unlisted.length,window.pdTest.drive.unreadable])`)
       check('drive check: nothing missing, nothing left over', String(h) === '0,0,0', String(h))
       const secret = JSON.parse(await a.js(`(async()=>{const t=window.pdTest.tx,s=await t.session();return JSON.stringify({s,h:t.tg?(await t.tg.getApiCredentials()).hash:'-'.repeat(32)})})()`))
-      check('no page errors', !a.logs.some(l => /EXCEPTION|Content Security/.test(l)), a.logs.filter(l => /EXCEPTION|Content Security/.test(l)).join().slice(0, 300))
+      const odd = a.logs.filter(l => /EXCEPTION|Content Security/.test(l) && !/127\.0\.0\.1:9666/.test(l)) // that address belongs to the attacking files, and being stopped is right
+      check('no page errors', !odd.length, odd.join().slice(0, 300))
       console.log(`      fetched after the reload: ${((await got()) / 1e6).toFixed(0)} MB in ${await a.js('window.pdGets')} requests`)
       a.detach()
       killProfile('profileA')
@@ -353,6 +377,130 @@ if (stage === 'serve') {
       check('after a sudden kill: no secret, no picture, no name on the disk', !d.hits.length, `${d.n} files${d.hits.length ? `: ${d.hits.map(x => x.split(' in ')[0])}` : ''}`)
       a = await start(A)
       check('and the password alone opens it', await openDrive(a, pw()))
+    },
+    /** Documents, and files that attack whoever looks at them, read back from the real Telegram. About 3 MB. */
+    async docs() {
+      await a.call('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+      await a.js(`window.__xss=undefined`)
+      const good = { 'report.docx': 'Report heading', 'old.doc': 'Report heading', 'rich.rtf': 'bold words', 'libre.odt': 'last cell', 'table.xlsx': 'Merged title', 'table.xls': 'Merged title', 'table.ods': 'Merged title', 'data.csv': 'Rahim, Karim', 'deck.pptx': 'Deck title', 'olddeck.ppt': 'Point two', 'libre.odp': 'Point one', 'readme.md': 'bold', 'work.ipynb': 'printed line', 'prog.py': 'def', 'novel.epub': 'dark night', 'pack.zip': 'report.docx', 'pack.7z': 'report.docx', 'rar5.rar': '.', 'pack.tar.gz': 'table.csv', 'font.ttf': 'quick brown fox', 'bangla.pdf': '' }
+      const bad = fs.readdirSync(`${media}/hostile`), all = [...Object.keys(good).map(n => `${media}/${n}`), ...bad.map(n => `${media}/hostile/${n}`)], n0 = await files(a)
+      await home(a)
+      let t = Date.now()
+      const there = await a.js(`(()=>{const d=window.pdTest.drive.tree,id=d.list('root').find(i=>d.items.get(i).n==='docs');if(!id)return 0;window.pdTest.view.go({k:'dir',id});return d.list(id).length})()`) // from an earlier run of this stage
+      if (!there) {
+        await a.js(`window.pdTest.drive.mkdir('docs').then(id=>window.pdTest.view.go({k:'dir',id}))`)
+        await a.file(all, 0)
+        await quiet(a, 420000) // Telegram asks for pauses of some minutes when many files are sent in a short time
+      }
+      check('documents arrive', there ? there === all.length : await files(a) === n0 + all.length, `${all.length} in ${((Date.now() - t) / 1000).toFixed(0)} s, slow down: ${await a.js('JSON.stringify(window.pdTest.tx.stats.waits)')}`)
+      if (await a.js(`!!document.querySelector('.list.tiles')`)) await a.click('Show as list')
+      if (await a.js(`!!document.querySelector('[aria-label="Close the list"]')`)) await a.click('Close the list') // the panel with the finished uploads lies over the last rows
+      const seen = `(()=>{const t=r=>[...r.childNodes].map(n=>n.nodeType===3?n.data:n.shadowRoot?t(n.shadowRoot):t(n)).join(' ');const d=document.querySelector('.viewer .content');return d?t(d):''})()`, slow = [], fail = []
+      for (const [f, word] of [...Object.entries(good), ...bad.map(n => [n, /svg$/.test(n) ? '' : 'MARK'])]) {
+        t = Date.now()
+        await clickRow(a, f, { count: 2 })
+        const ok = await wait(() => a.js(word ? `${seen}.includes(${JSON.stringify(word)})` : `!!(document.querySelector('.viewer canvas')?.width||document.querySelector('.viewer img.photo:not(.blur)')?.naturalWidth)`), 20000, 40)
+        slow.push(Date.now() - t)
+        await sleep(250)
+        const safe = await a.js(`window.__xss===undefined&&[...document.querySelectorAll('.viewer>header button')].every(b=>{const q=b.getBoundingClientRect();return b.contains(document.elementFromPoint(q.x+q.width/2,q.y+q.height/2))})&&location.href.startsWith(${JSON.stringify(URL_)})`)
+        if (!ok || !safe) fail.push(`${f}${ok ? '' : ' not shown'}${safe ? '' : ' NOT SAFE'}`)
+        if (!ok || slow.at(-1) > 5000) console.log(`      ${f}: ${ok ? 'slow' : 'not shown'} after ${slow.at(-1)} ms. ${(await a.js(`(document.querySelector('.viewer .note')?.textContent??'')+' | '+(document.querySelector('.viewer .content')?.textContent??'no viewer').slice(0,120)`)).replace(/\s+/g, ' ')}`)
+        await a.js(`document.querySelector('.viewer').close()`)
+        await wait(() => a.js(`!document.querySelector('.viewer')`), 3000)
+      }
+      check(`${Object.keys(good).length} kinds of files open, ${bad.length} attacking files do no harm`, !fail.length, `${fail.join(', ')} middle ${slow.sort((x, y) => x - y)[slow.length >> 1]} ms, slowest ${slow.at(-1)} ms`)
+    },
+    /** Finding the two channels in the real account, in all three ways. Prints numbers only. */
+    async finding() {
+      const calls = async () => { const c = await a.js('window.pdCalls'); return { pages: c['messages.getDialogs'] ?? 0, search: c['contacts.search'] ?? 0 } }
+      const first = await calls()
+      check('the password alone opens it, straight to the known channels', !first.pages && !first.search, JSON.stringify(first))
+      const same = `(c=>{const q=window.pdTest.tx.places(),i=x=>x?.inputPeer?.channelId;return i(c.files)===q.files.id&&i(c.index)===q.index.id})`
+      let t = Date.now()
+      const ok = await a.js(`window.pdTest.findChannels(window.pdTest.tx.tg).then(${same})`), second = await calls()
+      check('without that knowledge they are found too', ok, `${Date.now() - t} ms, ${second.pages ? `${second.pages} pages of chats` : 'by one search'}`)
+      t = Date.now()
+      const r = await a.js(`(async()=>{const q=window.pdTest.tx.places(),ids=new Set();let hit=0;for(const f of [0,1])for await(const c of window.pdTest.allChats(window.pdTest.tx.tg,f)){if(!ids.has(c.id)&&(c.id===q.files.id||c.id===q.index.id))hit++;ids.add(c.id)}return {hit,chats:ids.size}})()`), third = await calls()
+      check('going through all chats ends and finds them', r.hit === 2, `${third.pages - second.pages} pages, ${r.chats} groups and channels, ${Date.now() - t} ms`)
+      check('no pause was asked for', !Object.keys(await a.js('window.pdTest.tx.stats.waits')).length, await a.js('JSON.stringify(window.pdTest.tx.stats.waits)'))
+    },
+    /** Password and recovery key, with other "PCs" that share this login: a second drive object with a memory of its own. */
+    async locks() {
+      const set = async (n) => { await a.click('Settings'); await a.js(`document.querySelectorAll('dialog details')[${n}].open=true`) }, T = 'window.pdTest'
+      const opens = secret => a.js(`${T}.Drive.open(${T}.tx,${T}.memoryLocal(),${JSON.stringify(secret)}).then(d=>{d.close();return true},e=>{if(/cannot open|does not match|must have/.test(e.message))return false;throw e})`)
+      // The page was opened again with the password alone (stage "look"). It must have gone straight to the channels.
+      const calls = await a.js('window.pdCalls'), old2 = await a.js(`(async()=>{const c=window.pdTest.tx.places();return !!c&&c.files.id!==c.index.id})()`)
+      if (!dry) check('a later visit does not go through all chats', !calls['messages.getDialogs'] && !calls['contacts.search'] && old2, JSON.stringify(calls))
+      check('the real storage channels are private and hold nobody else', await a.js(`${T}.tx.outsiders()`) === 0 && !await a.js(`!!document.getElementById('strangers')`))
+      const fresh = async () => {
+        await set(1)
+        await a.field('Drive password', pw())
+        await a.click('New recovery key')
+        await a.click('Create')
+        await wait(() => a.js(`!!document.getElementById('recovery')`), 40000)
+        const k = await a.js(`document.getElementById('recovery').textContent`)
+        await a.js(`document.querySelector('dialog.settings').close()`)
+        return k
+      }
+      const first = await fresh()
+      check('a recovery key opens the drive', await opens({ recoveryKey: first }))
+      // PC 2 is open. PC 3 is open as well, but hears nothing of what the others do.
+      await a.js(`(async()=>{const p={password:${JSON.stringify(pw())}};window.pc2=await ${T}.Drive.open(${T}.tx,${T}.memoryLocal(),p);const deaf=Object.create(${T}.tx);deaf.onNote=()=>{};window.pc3=await ${T}.Drive.open(deaf,${T}.memoryLocal(),p)})()`)
+      const second = await fresh()
+      await a.js(`window.pc2.snapshot().then(()=>window.pc3.snapshot())`)
+      await sleep(2500)
+      check('a new recovery key makes the old one worthless, whatever other PCs do', !await opens({ recoveryKey: first }) && await opens({ recoveryKey: second }))
+      await set(0)
+      await a.field('Current password', pw())
+      const again = v => a.js(`(()=>{const l=[...document.querySelectorAll('dialog label')].find(l=>l.textContent==='New password again');l.querySelector('input').value=${JSON.stringify(v)}})()`)
+      await a.field('New password', 'Bangladesh2026'); await again('Bangladesh2026')
+      await a.click('Change password')
+      check('a password that is easy to guess is refused', await say(a, /too easy to guess/, 5000))
+      const old = pw(), next = crypto.randomBytes(18).toString('base64url')
+      await a.field('New password', next); await again(next)
+      fs.appendFileSync(PW, `\n${next}`)
+      await a.click('Change password')
+      check('password changes', await say(a, /Password changed/, 40000))
+      await a.js(`document.querySelector('dialog.settings').close()`)
+      await a.js('window.pc3.snapshot()')
+      await sleep(2500)
+      check('the old password opens nothing, the new one and the recovery key do', !await opens({ password: old }) && await opens({ password: next }) && await opens({ recoveryKey: second }))
+      const locks = await a.js(`(async()=>{const e=[];let before;for(;;){const p=await ${T}.tx.history('index',{before});if(!p.length)return e;for(const m of p)if(/^PD1[KS]:/.test(m.text))e.push(JSON.parse(m.text.slice(5)).e??0);before=p.at(-1).id}})()`)
+      check('no older lock is left on Telegram', new Set(locks).size === 1, String(locks))
+      await a.js('window.pc2.close();window.pc3.close()')
+      // Leave the tab, come back with "Back".
+      await a.js(`location.href='http://localhost:5181/PocketDrive/'`)
+      await wait(async () => /localhost/.test(await a.js('location.href')), 5000)
+      await a.js('history.back()')
+      check('after "Back" the drive is locked', await wait(async () => /Open your drive/.test(await a.text()), 15000) && !await a.js('!!window.pdTest'))
+      check('and opens with the new password', await openDrive(a, pw()))
+    },
+    /** Upload, download and jumps in a video. 20 MB up, about 30 MB down. */
+    async speed() {
+      await home(a)
+      const name = `speed-${Date.now() % 100000}.bin`, f = rnd(src, name, 20_000_000)
+      let t = Date.now()
+      await a.file(f, 0)
+      await wait(() => a.js(`[...window.pdTest.drive.tree.items.values()].some(x=>x.n==='${name}')`), 240000, 50)
+      const up = (Date.now() - t) / 1000
+      t = Date.now()
+      const sum = await a.js(`(async()=>{const d=window.pdTest.drive,id=[...d.tree.items].find(([,x])=>x.n==='${name}')[0];let n=0;await d.download(id,b=>{n+=b.length});return n})()`), dn = (Date.now() - t) / 1000 // checks the SHA-256 by itself
+      check('20 MB up and down, exact', sum === 20_000_000, `up ${up.toFixed(1)} s (${(160 / up).toFixed(0)} Mbps), down ${dn.toFixed(1)} s (${(160 / dn).toFixed(0)} Mbps)`)
+      await home(a)
+      t = Date.now()
+      await clickRow(a, 'live.mp4', { count: 2 })
+      const v = x => a.js(`(v=>${x})(document.querySelector('.viewer video'))`)
+      const plays = await wait(() => v('v.currentTime>0.05&&v.videoWidth===1280'), 40000, 30), start_ = Date.now() - t, steps = []
+      for (const x of [0.9, 0.2, 0.6, 0.05, 0.75]) {
+        t = Date.now()
+        await a.js(`(()=>{const r=document.querySelector('.seek');r.value=${x}*r.max;r.dispatchEvent(new Event('input'));r.dispatchEvent(new Event('change'))})()`)
+        await wait(() => v(`!v.seeking&&Math.abs(v.currentTime/v.duration-${x})<0.05`), 30000, 30)
+        steps.push(Date.now() - t)
+      }
+      check('video starts and jumps', plays && steps.every(x => x < 6000), `starts after ${start_} ms, jumps ${steps} ms`)
+      await a.click('Close')
+      const h = await a.js(`window.pdTest.drive.check().then(r=>[r.missing.length,r.unlisted.length,window.pdTest.drive.unreadable])`)
+      check('drive check: nothing missing, nothing left over', String(h) === '0,0,0', String(h))
     },
     /** Leaves nothing of ours behind: every file here was uploaded by this script. Then both logins end. */
     async finish() {

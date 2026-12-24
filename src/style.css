@@ -82,7 +82,7 @@ progress::-webkit-progress-bar { background: var(--line) } progress::-webkit-pro
 .place[aria-current=true] { background: var(--tint); font-weight: 600 }
 .used { margin-top: auto; padding: 0 14px; color: var(--soft); font-size: .92em }
 #center { min-width: 0; min-height: 0; display: flex; flex-direction: column; padding: 0 18px 18px 0 }
-#offline { margin: 0 0 10px; padding: 10px 16px; border-radius: 10px; border: 1px solid var(--warn); color: var(--warn); background: var(--card) }
+#offline, #strangers { margin: 0 0 10px; padding: 10px 16px; border-radius: 10px; border: 1px solid var(--warn); color: var(--warn); background: var(--card) }
 body > #offline { position: fixed; z-index: 5; left: 16px; right: 16px; top: 12px }
 #files { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--card); border: 1px solid var(--line); border-radius: 16px; overflow: hidden; position: relative; container-type: inline-size }
 #files.over { outline: 2px solid var(--go); outline-offset: -3px }
@@ -203,7 +203,7 @@ dialog > footer { display: flex; justify-content: flex-end; flex-wrap: wrap; gap
 .prose pre { font: 13.5px/1.55 Consolas, ui-monospace, monospace; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; overflow: auto } .prose :not(pre) > code { font: .9em Consolas, ui-monospace, monospace; background: var(--card); padding: 2px 6px; border-radius: 5px }
 .notebook { max-width: 980px } .cell { margin-bottom: 1.2em } .cell pre { margin-bottom: 6px } .notebook .out { margin: 0 0 8px; border: 0; background: none; padding: 4px 16px } .out.bad { color: var(--bad) } .out.prose { max-width: none } .notebook img.out { padding: 0 }
 .book { font-size: 1.08rem; max-width: 720px } .font p { margin: 0 0 .5em; line-height: 1.4 }
-.word { width: fit-content; min-width: 100%; background: #3a413d; min-height: 100% } .slides { background: #3a413d; min-height: 100%; padding: 14px; color: #000; color-scheme: light }
+.sealed { contain: layout paint; display: grid; width: fit-content; min-width: 100%; min-height: 100% } .word { min-width: 100%; background: #3a413d } .slides { background: #3a413d; min-height: 100%; padding: 14px; color: #000; color-scheme: light }
 .own select { width: auto; max-width: 260px; min-height: 36px; padding: 5px 10px }
 .grid { flex: 1; min-height: 0; overflow: auto; position: relative; outline: 0; font-size: 13.5px; background: var(--bg) } .grid-head { position: sticky; top: 0; z-index: 2; height: 26px; background: var(--card); color: var(--soft) } .grid-space { position: relative }
 .grid-row { position: absolute; left: 0; right: 0; height: 26px; border-bottom: 1px solid var(--line) } .grid-row > span, .grid-head > span { position: absolute; top: 0; height: 26px; line-height: 25px; padding: 0 8px; overflow: hidden; text-overflow: ellipsis; white-space: pre; border-right: 1px solid var(--line) } .grid-head > span { text-align: center; border-bottom: 1px solid var(--line) }

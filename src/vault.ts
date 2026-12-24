@@ -1,8 +1,9 @@
 // The saved Telegram login. Without the Drive password it is useless, even to someone who copies the whole browser profile.
 import { b64, openJson, passwordKey, PBKDF2_ITER, rand, sealJson, unb64 } from './crypto.ts'
 import type { Local } from './local.ts'
+import type { Places } from './telegram.ts'
 
-export interface Login { apiId: number, apiHash: string, session: string }
+export interface Login { apiId: number, apiHash: string, session: string, places?: Places }
 interface Vault { v: 1, i: number, s: string, d: string }
 const KEY = 'vault'
 

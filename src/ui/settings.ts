@@ -1,8 +1,9 @@
 import { CannotOpen } from '../crypto.ts'
+import { weak } from '../password.ts'
 import { hasVault, openVault, saveVault } from '../vault.ts'
 import { button, confirmBox, dialog, h, many, num, size, toast } from './dom.ts'
 import type { Session } from './login.ts'
-import { copyKey, explain, keyNote, weak } from './login.ts'
+import { copyKey, explain, keyNote } from './login.ts'
 
 export const LOCK_CHOICES = [5, 15, 60, 0]
 export const lockAfter = async (s: Session) => await s.local.get<number>('lock-after') ?? 15
@@ -23,7 +24,7 @@ export function settings(s: Session, act: { lock(): void, logout(): void, lockCh
       await s.drive.setPassword({ password: was }, now)
       if (!s.guest && await hasVault(s.local)) await saveVault(s.local, now, await openVault(s.local, was))
       for (const f of [old, a, b]) f.input.value = ''
-      say('Password changed. Other PCs will ask for the new one next time.', 'ok')
+      say('Password changed. Other PCs will ask for the new one next time. If somebody may know the old one, also open Telegram on your phone, go to Settings, then Devices, and end the logins that you do not use.', 'ok')
     } catch (x) { say(x instanceof CannotOpen ? 'The current password is not right' : explain(x), 'bad') }
   } }, old.el, a.el, b.el, h('button', { type: 'submit' }, 'Change password'), said)
 

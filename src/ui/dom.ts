@@ -94,6 +94,8 @@ export function date(at: number): string {
   const d = new Date(at)
   return d.toDateString() === new Date().toDateString() ? `Today ${TIME.format(d)}` : DAY.format(d)
 }
+/** A moment that may be tomorrow. */
+export const clockAt = (at: number) => new Date(at).toDateString() === new Date().toDateString() ? TIME.format(at) : `${DAY.format(at)}, ${TIME.format(at)}`
 export function duration(sec: number): string {
   if (sec < 60) return `${num(Math.max(1, Math.round(sec)))} seconds`
   if (sec < 3600) return `${num(Math.round(sec / 60))} minutes`

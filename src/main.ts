@@ -1,18 +1,19 @@
 import './style.css'
 import { Drive } from './drive.ts'
 import type { Local } from './local.ts'
-import { browserLocal } from './local.ts'
+import { browserLocal, memoryLocal } from './local.ts'
 import type { Doc } from './preview/doc.ts'
 import { whole } from './preview/doc.ts'
 import { Queue } from './queue.ts'
 import { save, saving } from './save.ts'
 import { startWorker } from './stream.ts'
-import { errText } from './telegram.ts'
+import { allChats, errText, findChannels } from './telegram.ts'
 import { ROOT } from './tree.ts'
+import { guard } from './trusted.ts'
 import type { View } from './ui/browse.ts'
 import { Browse } from './ui/browse.ts'
 import { dragging } from './ui/dnd.ts'
-import { button, confirmBox, h, icon, iconButton, line, menu, num, size, toast } from './ui/dom.ts'
+import { button, confirmBox, h, icon, iconButton, line, many, menu, num, size, toast } from './ui/dom.ts'
 import type { Session } from './ui/login.ts'
 import { explain, signIn } from './ui/login.ts'
 import type { Found } from './ui/pick.ts'
@@ -151,6 +152,8 @@ function openDrive(s: Session) {
     })
   }
   drive.onChange = changed
+  // Everything on Telegram is encrypted, but a stranger in the storage channel could see that it exists, and perhaps delete it.
+  void tx.outsiders().then((n) => { if (n) view.el.before(h('div', { id: 'strangers', role: 'alert' }, `Your storage on Telegram is not only yours: ${n === Infinity ? 'one of its two channels is public' : `${many(n, 'other person')} can reach it`}. The files stay encrypted, but they could be deleted. Open "PocketDrive Files" and "PocketDrive Index" in Telegram and remove everybody else.`)) }, () => {})
   drive.thumbs.onReady = (id, url) => view.picture(id, url)
   void s.local.get<boolean>('tiles').then((on) => { if (on) view.setTiles(true) })
   drive.onNewPassword = () => { leaving = true; void confirmBox('Password changed', ['The Drive password was changed on another PC. Open the drive again here with the new password.'], 'OK').then(() => location.reload()) }
@@ -176,12 +179,16 @@ function openDrive(s: Session) {
   }, 1000)
 
   // Hook for the automated tests. Removed from the normal build.
-  if (import.meta.env.VITE_AUTO || import.meta.env.VITE_MOCK) Object.assign(window, { pdTest: { tx, drive, queue, saving, view, idle: (ms: number) => { last -= ms } } })
+  if (import.meta.env.VITE_AUTO || import.meta.env.VITE_MOCK) Object.assign(window, { pdTest: { Drive, memoryLocal, allChats, findChannels, tx, drive, queue, saving, view, idle: (ms: number) => { last -= ms } } })
 }
 
 async function start() {
   if (window.top !== window.self) return root.replaceChildren('This page does not run inside another site') // clickjacking guard
   if (!isSecureContext) return root.replaceChildren('This page has to be opened from https or localhost')
+  guard()
+  // Browsers keep a page that was left for the "Back" button, with the drive still open. The next person must not find it.
+  addEventListener('pagehide', (e) => { if (e.persisted) document.body.replaceChildren() })
+  addEventListener('pageshow', (e) => { if (e.persisted) location.reload() })
   const old = await removeOldPlainLogin(), disk: Local = await browserLocal()
   void startWorker().catch(() => {}) // ready by the time something is played or saved
   document.body.append(offline)

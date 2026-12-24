@@ -1,9 +1,11 @@
-import type { Chat, Message } from '@mtcute/web'
+import type { Message } from '@mtcute/web'
 import type { Bytes } from './crypto.ts'
-import { InputMedia, Long, MemoryStorage, networkMiddlewares, TelegramClient, tl } from '@mtcute/web'
+import { Chat, InputMedia, Long, MemoryStorage, networkMiddlewares, TelegramClient, tl } from '@mtcute/web'
 
 export type Channel = 'files' | 'index'
 export interface Note { id: number, text: string, file?: { name: string, size: number } }
+/** Where the two channels are, so that a later visit can go straight there. */
+export type Places = Record<Channel, { id: number, hash: string }>
 export interface Stats { waits: Record<string, number>, waitSeconds: number, dc: number | null, premium: boolean | null }
 
 /** What the drive needs from Telegram. The automated tests use another implementation. */
@@ -24,6 +26,10 @@ export interface Transport {
   /** A new message in the index channel, as it arrives. */
   onNote(cb: (n: Note) => void): void
   remove(channel: Channel, ids: number[]): Promise<void>
+  /** How many others can reach the two channels. Infinity when one of them is public. */
+  outsiders(): Promise<number>
+  /** For the encrypted vault only, like the login. */
+  places(): Places | undefined
   /** The login, for the encrypted vault only. */
   session(): Promise<string>
   close(): Promise<void>
@@ -39,6 +45,8 @@ export interface LoginUi {
   onQr(url: string): void
   askPassword(retry: boolean): Promise<string>
   onStatus(s: string): void
+  /** Telegram wants a pause. Everything goes on by itself afterwards. */
+  onWait(seconds: number): void
   /** false while Telegram cannot be reached. Everything waits and continues by itself afterwards. */
   onLine(connected: boolean): void
 }
@@ -48,7 +56,82 @@ export class SessionEnded extends Error { constructor() { super('This login is n
 export const errText = (e: unknown): string =>
   tl.RpcError.is(e) ? e.text : e instanceof Error ? e.message || e.name : String(e)
 
-export async function connectTelegram(login: { apiId: number, apiHash: string, session?: string }, ui: LoginUi): Promise<Transport> {
+/** How many seconds Telegram asks to wait, if that is what this error says. The library keeps the number apart from the text. */
+export function waitOf(e: unknown): number | undefined {
+  const t = errText(e)
+  return /^FLOOD_(?:PREMIUM_)?WAIT_/.test(t) ? (e as { seconds?: number }).seconds ?? (Number(/\d+/.exec(t)?.[0]) || undefined) : undefined
+}
+/** Telegram gives a new QR code every 30 seconds. Nobody there after five minutes: stop asking for more. */
+const QR_CODES = 10
+const QR_GAP = 3000
+/** Never ask for QR codes in quick succession, for example when the clock of this PC is wrong. Telegram would lock the login for a while. */
+export const qrPace = (gap = QR_GAP) => {
+  let last = -Infinity
+  return async <C extends { request: { _: string } }, R>(ctx: C, next: (ctx: C) => Promise<R>): Promise<R> => {
+    if (ctx.request._ === 'auth.exportLoginToken') {
+      const wait = last + gap - performance.now()
+      if (wait > 0) await new Promise(r => setTimeout(r, wait))
+      last = performance.now()
+    }
+    return next(ctx)
+  }
+}
+
+/** Longer pauses than this are not waited for in silence, the person is told instead. */
+const WAIT_MOST = 5 * 60_000
+
+/**
+ * Every chat of a folder (1 is the archive). The library has the same, but it can ask for one page again and again
+ * without end when the last chat of a page has no message. On a real account that made Telegram lock the login.
+ */
+export async function* allChats(tg: Pick<TelegramClient, 'call'>, folderId: number): AsyncGenerator<tl.TypeChat> {
+  const seen = new Set<string>()
+  const name = (p: tl.TypePeer) => p._ === 'peerUser' ? `u${p.userId}` : p._ === 'peerChat' ? `g${p.chatId}` : `c${p.channelId}`
+  let from: { offsetDate: number, offsetId: number, offsetPeer: tl.TypeInputPeer } = { offsetDate: 0, offsetId: 0, offsetPeer: { _: 'inputPeerEmpty' } }
+  for (;;) {
+    const r = await tg.call({ _: 'messages.getDialogs', folderId, ...from, limit: 100, hash: Long.ZERO })
+    if (r._ === 'messages.dialogsNotModified') return
+    yield* r.chats
+    const before = seen.size, page = r.dialogs.filter(d => d._ === 'dialog')
+    for (const d of page) seen.add(name(d.peer))
+    if (r._ === 'messages.dialogs' || seen.size === before) return // that was all, or nothing new came
+    // The next page starts after the last chat whose newest message is known.
+    const last = page.findLast(d => r.messages.some(m => m._ !== 'messageEmpty' && m.id === d.topMessage && name(m.peerId) === name(d.peer)))
+    if (!last) return
+    const m = r.messages.find(m => m._ !== 'messageEmpty' && m.id === last.topMessage && name(m.peerId) === name(last.peer)) as tl.RawMessage, p = last.peer
+    const user = p._ === 'peerUser' ? r.users.find(u => u.id === p.userId) : undefined, chat = p._ === 'peerChannel' ? r.chats.find(c => c.id === p.channelId) : undefined
+    from = { offsetDate: m.date, offsetId: m.id, offsetPeer:
+      p._ === 'peerChat' ? { _: 'inputPeerChat', chatId: p.chatId }
+      : p._ === 'peerUser' ? (user?._ === 'user' && user.accessHash ? { _: 'inputPeerUser', userId: user.id, accessHash: user.accessHash } : { _: 'inputPeerEmpty' })
+      : chat && 'accessHash' in chat && chat.accessHash ? { _: 'inputPeerChannel', channelId: p.channelId, accessHash: chat.accessHash } : { _: 'inputPeerEmpty' } }
+  }
+}
+
+/**
+ * The two channels: where they were last time, or by Telegram's own search. Only when that does not find them, all chats
+ * are gone through. Somebody with many chats would otherwise be told to slow down at every login.
+ */
+export async function findChannels(tg: Pick<TelegramClient, 'getChat' | 'call'>, known?: Places): Promise<Partial<Record<Channel, Chat>>> {
+  if (known) {
+    const both = await Promise.all((['files', 'index'] as const).map(k => tg.getChat({ _: 'inputPeerChannel', channelId: known[k].id, accessHash: Long.fromString(known[k].hash) }).catch((e) => { if (waitOf(e)) throw e; return undefined })))
+    if (both.every(c => c?.isCreator)) return { files: both[0]!, index: both[1]! }
+  }
+  const found: Partial<Record<Channel, Chat>> = {}
+  const consider = (p: Chat) => {
+    if (p.chatType !== 'channel' || !p.isCreator) return
+    for (const k of ['files', 'index'] as const) {
+      // If there are ever two with the same name, every device picks the same one: the oldest.
+      if (p.title === TITLES[k] && !(found[k] && Math.abs(found[k].id) < Math.abs(p.id))) found[k] = p
+    }
+  }
+  const r = await tg.call({ _: 'contacts.search', q: 'PocketDrive', limit: 100 }).catch((e) => { if (waitOf(e)) throw e; return undefined })
+  for (const c of r?.chats ?? []) if (c._ === 'channel') consider(new Chat(c))
+  if (found.files && found.index) return found
+  for (const folderId of [0, 1]) for await (const c of allChats(tg, folderId)) if (c._ === 'channel') consider(new Chat(c))
+  return found
+}
+
+export async function connectTelegram(login: { apiId: number, apiHash: string, session?: string, places?: Places }, ui: LoginUi): Promise<Transport> {
   const stats: Stats = { waits: {}, waitSeconds: 0, dc: null, premium: null }
   const tg = new TelegramClient({
     apiId: login.apiId,
@@ -65,15 +148,18 @@ export async function connectTelegram(login: { apiId: number, apiHash: string, s
       connectionCount: (kind, dc, premium) =>
         kind === 'main' ? 0 : kind === 'download' ? 1 : kind === 'downloadSmall' ? 2 : premium || (dc !== 2 && dc !== 4) ? 8 : 4,
       middlewares: [
-        ...networkMiddlewares.basic(),
+        qrPace(),
+        ...networkMiddlewares.basic({ floodWaiter: { maxWait: WAIT_MOST, onBeforeWait: (_, s) => ui.onWait(s) } }),
         // Count every "slow down" answer from Telegram. We always obey it, never work around it.
         async (ctx, next) => {
+          if (import.meta.env.VITE_AUTO) { const g = globalThis as { pdCalls?: Record<string, number> }, c = g.pdCalls ??= {}; c[ctx.request._] = (c[ctx.request._] ?? 0) + 1 } // tests only
           const res = await next(ctx) as { _?: string, errorMessage?: string } | undefined
           const m = res?._ === 'mt_rpc_error' && /^(FLOOD_(?:PREMIUM_)?WAIT)_(\d+)/.exec(res.errorMessage ?? '')
           if (m) {
             const k = `${ctx.request._} ${m[1]}`
             stats.waits[k] = (stats.waits[k] ?? 0) + 1
             stats.waitSeconds += Number(m[2])
+            if (import.meta.env.VITE_AUTO) Object.assign(globalThis, { pdWait: { what: ctx.request._, seconds: Number(m[2]), until: Date.now() + Number(m[2]) * 1000 } }) // tests only
           }
           return res
         },
@@ -82,25 +168,29 @@ export async function connectTelegram(login: { apiId: number, apiHash: string, s
   })
   if (import.meta.env.VITE_AUTO) (globalThis as { pdConnecting?: (t: TelegramClient) => void }).pdConnecting?.(tg) // tests only
   tg.onConnectionState.add(s => ui.onLine(s === 'connected' || s === 'updating'))
+  let fresh = false // a new login was made just now
   try {
     ui.onStatus('Connecting to Telegram...')
-    let retry = false
+    let retry = false, codes = 0
     const me = await tg.start({
       ...(login.session && { session: login.session, sessionForce: true }),
       qrCodeHandler: (url) => {
         if (login.session) throw new SessionEnded() // the saved login should have been enough
+        if (++codes > QR_CODES) throw new Error('nobody scanned the QR code. Press the button to get a new one.')
         ui.onQr(url)
       },
       password: () => ui.askPassword(retry),
       invalidCodeCallback: () => { retry = true },
     })
+    fresh = !login.session
     stats.premium = me.isPremium
     stats.dc = await tg.getPrimaryDcId()
     const t = new Telegram(tg, stats)
     ui.onStatus('Looking for your drive...')
-    await t.find()
+    await t.find(login.places)
     return t
   } catch (e) {
+    if (fresh) await tg.logOut().catch(() => {}) // never leave a login behind that nobody can use or see
     await tg.destroy().catch(() => {})
     if (login.session && tl.RpcError.is(e) && /AUTH_KEY|SESSION_|USER_DEACTIVATED/.test(e.text)) throw new SessionEnded()
     throw e
@@ -119,15 +209,11 @@ class Telegram implements Transport {
   private docs = new Map<string, Promise<{ location: any, dcId: number, size: number }>>()
   constructor(tg: TelegramClient, stats: Stats) { this.tg = tg; this.stats = stats }
 
-  async find() {
-    for await (const d of this.tg.iterDialogs({ archived: 'keep' })) {
-      const p = d.peer
-      if (p.type !== 'chat' || p.chatType !== 'channel' || !p.isCreator) continue
-      for (const k of ['files', 'index'] as const) {
-        // If there are ever two with the same name, every device picks the same one: the oldest.
-        if (p.title === TITLES[k] && !(this.chats[k] && Math.abs(this.chats[k].id) < Math.abs(p.id))) this.chats[k] = p
-      }
-    }
+  async find(known?: Places) { this.chats = await findChannels(this.tg, known) }
+  places(): Places | undefined {
+    const at = (k: Channel) => { const p = this.chats[k]?.inputPeer; return p?._ === 'inputPeerChannel' ? { id: p.channelId, hash: p.accessHash.toString() } : undefined }
+    const files = at('files'), index = at('index')
+    return files && index && { files, index }
   }
   ready() { return !!(this.chats.files && this.chats.index) }
   async prepare() {
@@ -220,6 +306,11 @@ class Telegram implements Transport {
   onNote(cb: (n: Note) => void) { this.tg.onNewMessage.add((m) => { if (m.chat.id === this.chats.index?.id) cb(note(m)) }) }
   async remove(channel: Channel, ids: number[]) {
     for (let i = 0; i < ids.length; i += 100) await this.tg.deleteMessagesById(this.peer(channel), ids.slice(i, i + 100))
+  }
+
+  async outsiders() {
+    const both = await Promise.all((['files', 'index'] as const).map(k => this.tg.getFullChat(this.peer(k))))
+    return Math.max(...both.map(c => c.username || c.usernames?.length ? Infinity : c.membersCount - 1), 0)
   }
 
   session() { return this.tg.exportSession() }

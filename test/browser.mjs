@@ -29,7 +29,7 @@ export async function attach({ port, url, preload, match = '' }) {
   if (!target) throw new Error('browser did not start')
   const ws = new WebSocket(target.webSocketDebuggerUrl)
   await new Promise((r, j) => { ws.onopen = r; ws.onerror = j })
-  const page = { downloads: [] }
+  const page = { downloads: [], closed: false }
   let id = 0
   const pending = new Map(), logs = []
   ws.onmessage = (e) => {
@@ -41,7 +41,8 @@ export async function attach({ port, url, preload, match = '' }) {
     else if (m.method === 'Page.javascriptDialogOpening') void call('Page.handleJavaScriptDialog', { accept: true })
     else if (m.method === 'Runtime.exceptionThrown') logs.push(`EXCEPTION ${(m.params.exceptionDetails.exception?.description ?? m.params.exceptionDetails.text).slice(0, 300)}`)
   }
-  const call = (method, params = {}) => new Promise((r) => { pending.set(++id, r); ws.send(JSON.stringify({ id, method, params })) })
+  ws.onclose = () => { page.closed = true; for (const r of pending.values()) r({ error: { message: 'the window was closed' } }) }
+  const call = (method, params = {}) => new Promise((r) => { if (page.closed) return r({ error: { message: 'the window was closed' } }); pending.set(++id, r); ws.send(JSON.stringify({ id, method, params })) })
   for (const d of ['Log', 'Runtime', 'Page', 'DOM']) await call(`${d}.enable`)
   // A page in the background postpones loading video, which would look like a hang.
   await call('Page.bringToFront')
@@ -49,8 +50,9 @@ export async function attach({ port, url, preload, match = '' }) {
   if (preload) await call('Page.addScriptToEvaluateOnNewDocument', { source: preload })
   if (url) { await call('Page.navigate', { url }); await sleep(900) }
 
-  const js = async (x) => {
-    const r = await call('Runtime.evaluate', { expression: x, awaitPromise: true, returnByValue: true, userGesture: true })
+  /** `strict`: the page's own rules also hold for this code. Normally the test tool may use eval where the page may not. */
+  const js = async (x, strict = false) => {
+    const r = await call('Runtime.evaluate', { expression: x, awaitPromise: true, returnByValue: true, userGesture: true, allowUnsafeEvalBlockedByCSP: !strict })
     if (!r || r.error || r.exceptionDetails) throw new Error(r?.error?.message ?? r?.exceptionDetails?.exception?.description ?? 'script failed')
     return r.result.value
   }

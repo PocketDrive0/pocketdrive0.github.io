@@ -1,6 +1,6 @@
 // The drive itself: opens it with the password, keeps the index in step with other devices, and owns every change.
 import type { Bytes, KeyRecord, Keys } from './crypto.ts'
-import { CannotOpen, changePassword, changeRecoveryKey, createKeys, newId, openJson, openKeys, PART, PBKDF2_ITER, rand, seal, sealJson, text, unb64, unseal, utf8 } from './crypto.ts'
+import { CannotOpen, changePassword, changeRecoveryKey, createKeys, epoch, newId, openJson, openKeys, PART, PBKDF2_ITER, rand, seal, sealJson, text, unb64, unseal, utf8 } from './crypto.ts'
 import type { Caption, FileData, Progress, Source, UploadState } from './files.ts'
 import { captionBody, chunkCount, download, FileChanged, getRange, isCaption, newUpload, Reader, upload, VOLUME_CHUNKS } from './files.ts'
 import type { Local } from './local.ts'
@@ -28,6 +28,7 @@ async function zip(b: Bytes, way: 'pack' | 'unpack'): Promise<Bytes> {
 const parseKey = (s: string): KeyRecord | undefined => {
   try { const r = JSON.parse(s) as KeyRecord; return r.v === 1 && r.kid && r.p && r.r ? r : undefined } catch { return undefined }
 }
+const lockOf = (m: Note) => m.text.startsWith(KEY) ? parseKey(m.text.slice(KEY.length)) : m.text.startsWith(SNAP) ? parseKey(m.text.slice(SNAP.length)) : undefined
 
 /** Reads the index channel from the newest message backwards and remembers what it has read. */
 class Backwards {
@@ -43,13 +44,15 @@ class Backwards {
     return !this.end
   }
 }
-/** The newest lock on the master key. Snapshots carry a copy, so this never has to read far. */
+/**
+ * The newest lock on the master key. Snapshots carry a copy, so this never has to read far. A snapshot that was on its
+ * way while another PC changed the lock carries an old one, so the messages next to it are looked at as well.
+ */
 async function findKey(back: Backwards): Promise<KeyRecord | undefined> {
   for (let i = 0; ; i++) {
     if (i >= back.seen.length && !await back.more()) return undefined
-    const t = back.seen[i].text
-    const r = t.startsWith(KEY) ? parseKey(t.slice(KEY.length)) : t.startsWith(SNAP) ? parseKey(t.slice(SNAP.length)) : undefined
-    if (r) return r
+    const first = lockOf(back.seen[i])
+    if (first) return back.seen.slice(i + 1).reduce((best, m) => { const r = lockOf(m); return r?.kid === best.kid && epoch(r) > epoch(best) ? r : best }, first)
   }
 }
 
@@ -96,6 +99,7 @@ export class Drive {
   static async create(tx: Transport, local: Local, password: string, iterations = PBKDF2_ITER): Promise<{ drive: Drive, recoveryKey: string }> {
     await tx.prepare()
     if (await Drive.exists(tx)) throw new Error('a drive already exists')
+    if (await tx.outsiders()) throw new Error('Somebody else can reach the channels "PocketDrive Files" and "PocketDrive Index" on Telegram. Rename or delete them there, then try again.')
     const { keys, record, recoveryKey } = await createKeys(password, iterations)
     const id = await tx.sendNote(KEY + JSON.stringify(record))
     // Two devices may do this at the same moment. The first record in the channel wins.
@@ -120,7 +124,7 @@ export class Drive {
     if (cache) {
       // Only what arrived since the last visit can hold a newer lock.
       const news = await newer(tx, cache.upto)
-      record = news.flatMap(m => m.text.startsWith(KEY) ? parseKey(m.text.slice(KEY.length)) ?? [] : []).filter(r => r.kid === cache.record.kid).at(-1) ?? cache.record
+      record = news.reduce((best, m) => { const r = m.text.startsWith(KEY) ? lockOf(m) : undefined; return r?.kid === best.kid && epoch(r) >= epoch(best) ? r : best }, cache.record)
     } else record = await findKey(back)
     if (!record) throw new Error('no drive found')
     const drive = new Drive(tx, local, await openKeys(record, secret), record)
@@ -141,6 +145,7 @@ export class Drive {
     await this.refresh()
     this.tx.onNote(n => void this.heard(n).catch(() => {}))
     void this.finishRemovals().catch(() => {})
+    void this.finishRelock().catch(() => {})
     void this.thumbs.sweep().catch(() => {})
     try { this.places = new Map(await openJson<[string, [number, number]][]>(this.keys.local, 'places', await this.local.get<string>('places') ?? '')) } catch { /* none yet */ }
   }
@@ -157,8 +162,7 @@ export class Drive {
     }, 1500)
   }
   static async forgetLocal(local: Local) {
-    await local.del('drive')
-    await local.del('places')
+    for (const k of ['drive', 'places', 'relock']) await local.del(k)
     for (const p of ['up:', 'rm:', 'th:']) for (const k of await local.keys(p)) await local.del(k)
   }
 
@@ -212,6 +216,9 @@ export class Drive {
       for (const op of ops) this.tree.apply(op)
       changed ||= ops.length > 0
       this.sinceSnapshot = m.text.startsWith(SNAP) ? 0 : this.sinceSnapshot + (ops.length ? 1 : 0)
+      // Written by a PC that had not heard of the newest password or recovery key yet. It would bring the old one back.
+      const lock = m.text.startsWith(SNAP) ? lockOf(m) : undefined
+      if (lock?.kid === this.record.kid && epoch(lock) < epoch(this.record)) await this.tx.remove('index', [m.id]).catch(() => {})
       this.upto = m.id
     }
     if (!news.length || this.closed) return
@@ -225,7 +232,11 @@ export class Drive {
       if (m.text === BIG_OPS && m.file) return JSON.parse(text(await this.document(m, 'ops'))) as Op[]
       if (m.text.startsWith(KEY)) {
         const r = parseKey(m.text.slice(KEY.length))
-        if (r && r.kid === this.record.kid && r.p !== this.record.p) { this.record = r; this.onNewPassword() }
+        if (r && r.kid === this.record.kid && epoch(r) >= epoch(this.record)) {
+          const password = r.p !== this.record.p
+          this.record = r // also when only the recovery key is new
+          if (password) this.onNewPassword()
+        }
       }
     } catch (e) {
       if (!(e instanceof CannotOpen)) throw e // a network problem: stop here and retry, never skip a change
@@ -377,28 +388,41 @@ export class Drive {
 
   // ---------- safety ----------
   async setPassword(old: Secret, password: string, iterations = PBKDF2_ITER) {
+    await this.newestLock()
     await this.relock(await changePassword(this.record, old, password, iterations))
   }
   async newRecoveryKey(password: string): Promise<string> {
+    await this.newestLock()
     const { record, recoveryKey } = await changeRecoveryKey(this.record, password)
     await this.relock(record)
     return recoveryKey
   }
+  /** A new lock is made from the newest one, so a change on another PC is never undone. */
+  private async newestLock() {
+    await this.refresh()
+    const there = await findKey(new Backwards(this.tx))
+    if (there?.kid === this.record.kid && epoch(there) >= epoch(this.record)) this.record = there
+  }
   /** Put a new lock on the master key and remove every older one, so an old password is worth nothing any more. */
   private async relock(record: KeyRecord) {
+    await this.local.set('relock', true)
     this.record = record
     const id = await this.tx.sendNote(KEY + JSON.stringify(record))
     this.early.set(id, { id, text: KEY + JSON.stringify(record) })
     await this.sync()
     await this.saveCache()
+    await this.finishRelock()
+  }
+  /** Runs again at the next start when it was interrupted, otherwise an old lock could stay for ever. */
+  private async finishRelock() {
+    if (!await this.local.get('relock')) return
     await this.snapshot() // carries the new lock; the older snapshots carry the old one
-    const back = new Backwards(this.tx)
+    const back = new Backwards(this.tx), mine = JSON.stringify(this.record)
     while (await back.more());
-    const now = JSON.stringify(record)
-    if (!back.seen.some(m => m.id === id) || !back.seen.some(m => m.text === SNAP + now)) return // never remove the old before the new is really there
-    const old = back.seen.filter(m => (m.text.startsWith(KEY) && m.text !== KEY + now && parseKey(m.text.slice(KEY.length))?.kid === record.kid)
-      || (m.text.startsWith(SNAP) && m.text !== SNAP + now && parseKey(m.text.slice(SNAP.length))?.kid === record.kid)).map(m => m.id)
+    if (!back.seen.some(m => m.text === KEY + mine) || !back.seen.some(m => m.text === SNAP + mine)) return // never remove the old before the new is really there
+    const old = back.seen.filter((m) => { const r = lockOf(m); return r?.kid === this.record.kid && epoch(r) < epoch(this.record) }).map(m => m.id)
     if (old.length) await this.tx.remove('index', old)
+    await this.local.del('relock')
   }
 
   /** Compare the index with what is really on Telegram. Reads only, changes nothing. */

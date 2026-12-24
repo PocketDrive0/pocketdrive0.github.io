@@ -8,7 +8,7 @@ import { serve } from './server.mjs'
 
 const [dist, media, work] = process.argv.slice(2), only = process.argv[5]?.split(','), shots = process.env.SHOTS
 let failed = 0, port = 9300 + Number(process.env.PORT_SHIFT ?? 0)
-const PW = 'correct horse battery', m = n => `${media}/${n}`
+const PW = 'correct horse battery staple', m = n => `${media}/${n}`
 
 async function scenario(name, net, job, browsers = ['chrome']) {
   if (only && !only.includes(name)) return
