@@ -1,0 +1,32 @@
+{
+  "name": "pocketdrive",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "start": "vite preview --open",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build",
+    "test": "node --test \"test/*.test.ts\""
+  },
+  "dependencies": {
+    "@aiden0z/pptx-renderer": "1.4.0",
+    "@mtcute/web": "0.32.9",
+    "@noble/hashes": "2.5.1",
+    "ag-psd": "34.2.8",
+    "docx-preview": "0.4.1",
+    "dompurify": "3.5.2",
+    "heic-to": "1.6.7",
+    "highlight.js": "11.13.0",
+    "libarchive.js": "2.0.2",
+    "marked": "18.4.4",
+    "pdfjs-dist": "6.5.438",
+    "qrcode-generator": "2.0.4",
+    "utif2": "4.1.0",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+  },
+  "devDependencies": {
+    "typescript": "7.1.2",
+    "vite": "8.4.5"
+  }
+}
