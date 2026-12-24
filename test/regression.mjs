@@ -265,7 +265,7 @@ await Promise.all([
     const p = await open({ port: port + 900, profile, url })
     await p.field('Drive password', PW)
     await p.click('Open')
-    check('ended login: asks for a new QR, saved copy is gone', await say(p, /with the QR code again/) && !(await stored(p)).includes('vault'))
+    check('ended login: asks to log in again, saved copy is gone', await say(p, /please log in again/) && !(await stored(p)).includes('vault'))
     await p.close()
   }),
   scenario('passwords', {}, async ({ st, check, a, b, profile }) => {

@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { test } from 'node:test'
-import { Chat, Long, networkMiddlewares, tl } from '@mtcute/web'
+import { Chat, Long, networkMiddlewares, tl, User } from '@mtcute/web'
 import type { KeyRecord } from '../src/crypto.ts'
 import { CannotOpen, epoch } from '../src/crypto.ts'
 import { Drive } from '../src/drive.ts'
 import { memoryLocal } from '../src/local.ts'
 import { strength, weak } from '../src/password.ts'
-import { allChats, findChannels, qrPace, waitOf } from '../src/telegram.ts'
+import { codeOf, phoneLogin, phoneOf, allChats, findChannels, qrPace, waitOf } from '../src/telegram.ts'
 import { Crash, FakeTelegram } from './fake.ts'
 
 const PW = 'correct horse battery staple', NEW = 'marble window under seven rivers', FAST = 100_000, wait = (ms: number) => new Promise(r => setTimeout(r, ms))
@@ -144,4 +144,63 @@ test('going through all chats ends, sees every one, and gets past chats without 
   const same = { call: async () => { asked++; return { _: 'messages.dialogsSlice', count: 9, users: [], chats: [channel(1, 'x')], messages: [{ _: 'message', id: 7, date: 5, peerId: { _: 'peerChannel', channelId: 1 } }], dialogs: [{ _: 'dialog', peer: { _: 'peerChannel', channelId: 1 }, topMessage: 7 }] } } } as unknown as Parameters<typeof allChats>[0]
   for await (const _ of allChats(same, 0)); // always the same page, as on the real account
   assert.equal(asked, 2)
+})
+
+// ---------- login by phone number ----------
+const rpc = (text: string) => tl.RpcError.fromTl({ _: 'mt_rpc_error', errorCode: 400, errorMessage: text })
+/** Telegram's side: `answers` are given one after the other, an Error is thrown. */
+function telegram(answers: Record<string, unknown[]>) {
+  const log: { _: string, [k: string]: unknown }[] = [], user = { _: 'user', id: 1, firstName: 'x' }
+  const next = (m: { _: string }) => { log.push(m); const a = answers[m._]?.shift(); if (a === undefined) throw new Error(`not expected: ${m._}`); if (a instanceof Error) throw a; return a }
+  const tg = { call: async (m: { _: string }) => next(m), checkPassword: async (p: object) => { next({ _: 'password', ...p }); return new User(user as never) }, notifyLoggedIn: async () => user } as unknown as Parameters<typeof phoneLogin>[0]
+  return { tg, log, names: () => log.map(m => m._).join() }
+}
+const sent = (type = 'auth.sentCodeTypeApp') => ({ _: 'auth.sentCode', type: { _: type, length: 5 }, phoneCodeHash: 'H' })
+/** The person: gives the answers in this order. */
+function person(numbers: string[], codes: string[], words: string[] = []) {
+  const problems: (string | undefined)[] = []
+  return { problems, ui: { askPassword: async () => words.shift()!, phone: { number: async (p?: string) => { problems.push(p); const n = numbers.shift(); if (!n) throw new Error('nobody there'); return n }, code: async (_: unknown, __: string, p?: string) => { problems.push(p); const c = codes.shift(); if (!c) throw new Error('nobody there'); return c } } } }
+}
+const API = { apiId: 1, apiHash: 'h' }, IN = { _: 'auth.authorization' }
+
+test('only a full phone number is accepted, so that no stranger gets the code', () => {
+  for (const [typed, n] of [['+12025550143', '+12025550143'], ['+1 202-555-0143', '+12025550143'], [' 0012025550143 ', '+12025550143'], ['+১২০২৫৫৫০১৪৩', '+12025550143'], ['+1 (202) 555-0143', '+12025550143']]) assert.equal(phoneOf(typed), n, typed)
+  for (const typed of ['', '+', '02025550143', '2025550143', '12025550143', '+02025550143', '+880', '+120255501431234567', '+880179x000417', '+12025550143;1']) assert.equal(phoneOf(typed), undefined, typed)
+  assert.deepEqual(['73915', '739 15', '739-15', '৭৩৯১৫', '7391', '', 'abcde', '12345678901'].map(codeOf), ['73915', '73915', '73915', '73915', '7391', undefined, undefined, undefined])
+})
+test('phone login: number, code and 2-Step password, each asked for again when wrong', async () => {
+  const t = telegram({ 'auth.sendCode': [rpc('PHONE_NUMBER_INVALID'), sent()], 'auth.signIn': [rpc('PHONE_CODE_INVALID'), rpc('SESSION_PASSWORD_NEEDED')], 'password': [rpc('PASSWORD_HASH_INVALID'), {}] })
+  const p = person(['+12025550199', '+12025550143'], ['11111', '73915'], ['no', 'yes'])
+  assert.equal((await phoneLogin(t.tg, API, p.ui, 0)).id, 1)
+  assert.equal(t.names(), 'auth.sendCode,auth.sendCode,auth.signIn,auth.signIn,password,password')
+  assert.deepEqual({ ...t.log[3] }, { _: 'auth.signIn', phoneNumber: '12025550143', phoneCodeHash: 'H', phoneCode: '73915' })
+  assert.match(p.problems[1]!, /does not know this number/)
+  assert.match(p.problems[3]!, /4 more tries/)
+})
+test('phone login ends when it should: expired, wrong five times, nobody there. An unused code is cancelled', async () => {
+  const run = async (signIn: unknown[], codes: string[], type?: string) => {
+    const t = telegram({ 'auth.sendCode': [sent(type)], 'auth.signIn': signIn, 'auth.cancelCode': [true] })
+    const e = await phoneLogin(t.tg, API, person(['+12025550143'], codes).ui, 0).then(() => 'in', (e: Error) => (e as { text?: string }).text ?? e.message)
+    return [e, t.log.filter(m => m._ === 'auth.signIn').length, t.names().endsWith('auth.cancelCode')]
+  }
+  assert.deepEqual(await run([rpc('PHONE_CODE_EXPIRED')], ['1234']), ['PHONE_CODE_EXPIRED', 1, false])
+  assert.deepEqual(await run(Array.from({ length: 9 }, () => rpc('PHONE_CODE_INVALID')), Array(9).fill('1234')), ['PHONE_CODE_INVALID', 5, true])
+  assert.deepEqual(await run([], []), ['nobody there', 0, true])
+  assert.deepEqual(await run([{ _: 'auth.authorizationSignUpRequired' }], ['1234']), ['PHONE_NUMBER_UNOCCUPIED', 1, false])
+  assert.deepEqual(await run([rpc('FLOOD_WAIT_900')], ['1234']), ['FLOOD_WAIT_%d', 1, true])
+  assert.deepEqual(await run([], ['1234'], 'auth.sentCodeTypeSetUpEmailRequired'), ['Telegram does not send a code for this login. Use the QR code.', 0, false])
+})
+test('phone login: a code that came by email is given back as one', async () => {
+  const t = telegram({ 'auth.sendCode': [sent('auth.sentCodeTypeEmailCode')], 'auth.signIn': [IN] })
+  await phoneLogin(t.tg, API, person(['+12025550143'], ['73915']).ui, 0)
+  assert.deepEqual(t.log[1].emailVerification, { _: 'emailVerificationCode', code: '73915' })
+  assert.equal(t.log[1].phoneCode, undefined)
+})
+test('phone login: a second code is not asked for right away', async () => {
+  const t = telegram({ 'auth.sendCode': [sent(), sent()], 'auth.signIn': [IN, IN] })
+  await phoneLogin(t.tg, API, person(['+12025550143'], ['73915']).ui, 0)
+  const p = person(['+12025550143'], ['73915'])
+  await assert.rejects(phoneLogin(t.tg, API, p.ui, 60_000), /nobody there/)
+  assert.match(p.problems[1]!, /try again in (60|59) seconds/)
+  assert.equal(t.names(), 'auth.sendCode,auth.signIn')
 })

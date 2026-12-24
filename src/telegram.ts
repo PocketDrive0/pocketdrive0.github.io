@@ -1,6 +1,6 @@
 import type { Message } from '@mtcute/web'
 import type { Bytes } from './crypto.ts'
-import { Chat, InputMedia, Long, MemoryStorage, networkMiddlewares, TelegramClient, tl } from '@mtcute/web'
+import { Chat, InputMedia, Long, MemoryStorage, networkMiddlewares, TelegramClient, tl, User } from '@mtcute/web'
 
 export type Channel = 'files' | 'index'
 export interface Note { id: number, text: string, file?: { name: string, size: number } }
@@ -49,9 +49,20 @@ export interface LoginUi {
   onWait(seconds: number): void
   /** false while Telegram cannot be reached. Everything waits and continues by itself afterwards. */
   onLine(connected: boolean): void
+  /** Log in with the phone number instead of a QR code. */
+  phone?: PhoneUi
+  /** The person went back. */
+  signal?: AbortSignal
+}
+/** Where Telegram sent the code. */
+export type CodeWay = 'app' | 'sms' | 'call' | 'email' | 'fragment'
+export interface PhoneUi {
+  /** `problem`: what was wrong with the last answer. */
+  number(problem?: string): Promise<string>
+  code(way: CodeWay, phone: string, problem?: string): Promise<string>
 }
 /** The saved login was ended from another device or by Telegram. */
-export class SessionEnded extends Error { constructor() { super('This login is no longer valid at Telegram, please log in with the QR code again') } }
+export class SessionEnded extends Error { constructor() { super('This login is no longer valid at Telegram, please log in again') } }
 
 export const errText = (e: unknown): string =>
   tl.RpcError.is(e) ? e.text : e instanceof Error ? e.message || e.name : String(e)
@@ -74,6 +85,77 @@ export const qrPace = (gap = QR_GAP) => {
       last = performance.now()
     }
     return next(ctx)
+  }
+}
+
+const latin = (s: string) => s.replace(/[০-৯]/g, c => String(c.charCodeAt(0) - 0x9E6))
+/**
+ * A phone number with its country code, or nothing. The plus sign is required: without it "1712345678" would be a number
+ * in another country, and a stranger would get the code.
+ */
+export const phoneOf = (typed: string): string | undefined => /^\+[1-9]\d{7,14}$/.exec(latin(typed).replace(/[\s().-]/g, '').replace(/^00/, '+'))?.[0]
+/** The code as Telegram wants it. People copy it with spaces or a dash. */
+export const codeOf = (typed: string): string | undefined => /^\d{3,10}$/.exec(latin(typed).replace(/[\s-]/g, ''))?.[0]
+
+const WAYS: Partial<Record<tl.auth.TypeSentCodeType['_'], CodeWay>> = {
+  'auth.sentCodeTypeApp': 'app', 'auth.sentCodeTypeSms': 'sms', 'auth.sentCodeTypeCall': 'call', 'auth.sentCodeTypeEmailCode': 'email', 'auth.sentCodeTypeFragmentSms': 'fragment',
+}
+const CODE_TRIES = 5
+/** Telegram blocks a number for hours when it asks for many codes. */
+const CODE_GAP = 60_000
+let codeAt = -Infinity
+/** For things that should happen, but that nobody has to wait for when Telegram cannot be reached. */
+const quietly = (p: Promise<unknown>, ms: number) => Promise.race([p.catch(() => {}), new Promise(r => setTimeout(r, ms))])
+
+/**
+ * Login with the phone number and the code that Telegram sends. The library has the same, but there an expired code is asked
+ * for again without end, and a code that came by email is not accepted. Neither the number nor the code is kept anywhere.
+ */
+export async function phoneLogin(tg: Pick<TelegramClient, 'call' | 'checkPassword' | 'notifyLoggedIn'>, api: { apiId: number, apiHash: string }, ui: Pick<LoginUi, 'askPassword' | 'signal'> & { phone: PhoneUi }, gap = CODE_GAP): Promise<User> {
+  const opt = { abortSignal: ui.signal }
+  const password = async () => {
+    for (let retry = false; ; retry = true) {
+      const word = await ui.askPassword(retry)
+      try { return await tg.checkPassword({ password: word, ...opt }) } catch (e) { if (!tl.RpcError.is(e, 'PASSWORD_HASH_INVALID')) throw e }
+    }
+  }
+  let phone = '', sent: tl.auth.TypeSentCode | undefined
+  for (let why: string | undefined; !sent;) {
+    phone = await ui.phone.number(why)
+    const rest = Math.ceil((codeAt + gap - performance.now()) / 1000)
+    if (rest > 0) { why = `The last code was asked for less than a minute ago. Please try again in ${rest} seconds. Telegram blocks a number that asks for too many codes.`; continue }
+    try {
+      sent = await tg.call({ _: 'auth.sendCode', phoneNumber: phone.slice(1), ...api, settings: { _: 'codeSettings' } }, opt)
+      codeAt = performance.now()
+    } catch (e) {
+      if (tl.RpcError.is(e, 'SESSION_PASSWORD_NEEDED')) return password()
+      if (!tl.RpcError.is(e, 'PHONE_NUMBER_INVALID')) throw e
+      why = 'Telegram does not know this number. Check it, with the country code.'
+    }
+  }
+  if (sent._ === 'auth.sentCodeSuccess') return new User(await tg.notifyLoggedIn(sent.authorization))
+  const way = sent._ === 'auth.sentCode' ? WAYS[sent.type._] : undefined
+  if (sent._ !== 'auth.sentCode' || !way) throw new Error('Telegram does not send a code for this login. Use the QR code.')
+  const to = { phoneNumber: phone.slice(1), phoneCodeHash: sent.phoneCodeHash }
+  let used = false
+  try {
+    for (let left = CODE_TRIES, why: string | undefined; ;) {
+      const code = await ui.phone.code(way, phone, why)
+      try {
+        const r = await tg.call({ _: 'auth.signIn', ...to, ...(way === 'email' ? { emailVerification: { _: 'emailVerificationCode', code } } : { phoneCode: code }) }, opt)
+        used = true
+        if (r._ === 'auth.authorizationSignUpRequired') throw new Error('PHONE_NUMBER_UNOCCUPIED')
+        return new User(await tg.notifyLoggedIn(r))
+      } catch (e) {
+        if (tl.RpcError.is(e, 'SESSION_PASSWORD_NEEDED')) { used = true; return await password() }
+        if (tl.RpcError.is(e, 'PHONE_CODE_EXPIRED')) used = true
+        if (!(tl.RpcError.is(e, 'PHONE_CODE_INVALID') || tl.RpcError.is(e, 'PHONE_CODE_EMPTY')) || !--left) throw e
+        why = `This code is not right. ${left === 1 ? 'One more try' : `${left} more tries`}.`
+      }
+    }
+  } catch (e) {
+    if (!used) await quietly(tg.call({ _: 'auth.cancelCode', ...to }), 3000) // nobody else can use it now
+    throw e
   }
 }
 
@@ -172,7 +254,8 @@ export async function connectTelegram(login: { apiId: number, apiHash: string, s
   try {
     ui.onStatus('Connecting to Telegram...')
     let retry = false, codes = 0
-    const me = await tg.start({
+    const me = ui.phone && !login.session ? await phoneLogin(tg, { apiId: login.apiId, apiHash: login.apiHash }, { ...ui, phone: ui.phone }) : await tg.start({
+      abortSignal: ui.signal,
       ...(login.session && { session: login.session, sessionForce: true }),
       qrCodeHandler: (url) => {
         if (login.session) throw new SessionEnded() // the saved login should have been enough
@@ -183,6 +266,7 @@ export async function connectTelegram(login: { apiId: number, apiHash: string, s
       invalidCodeCallback: () => { retry = true },
     })
     fresh = !login.session
+    ui.signal?.throwIfAborted()
     stats.premium = me.isPremium
     stats.dc = await tg.getPrimaryDcId()
     const t = new Telegram(tg, stats)
@@ -190,7 +274,8 @@ export async function connectTelegram(login: { apiId: number, apiHash: string, s
     await t.find(login.places)
     return t
   } catch (e) {
-    if (fresh) await tg.logOut().catch(() => {}) // never leave a login behind that nobody can use or see
+    // Never leave a login behind that nobody can use or see. Who goes back at the last moment may be logged in already.
+    if (fresh || ui.signal?.aborted) await quietly(tg.logOut(), 8000)
     await tg.destroy().catch(() => {})
     if (login.session && tl.RpcError.is(e) && /AUTH_KEY|SESSION_|USER_DEACTIVATED/.test(e.text)) throw new SessionEnded()
     throw e

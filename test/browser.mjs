@@ -69,7 +69,7 @@ export async function attach({ port, url, preload, match = '' }) {
   const field = (label, value) => patient(`field "${label}"`, `(()=>{const x=${FIND(label)};if(!x)return false;if(x.isContentEditable)x.textContent=${JSON.stringify(value)};else x.value=${JSON.stringify(value)};x.dispatchEvent(new Event('input',{bubbles:true}));return true})()`)
   /** Real key presses, one by one. */
   const type = async (label, value) => {
-    await patient(`field "${label}"`, `(()=>{const x=${label === 'search' ? `document.querySelector('.search .line')` : FIND(label)};if(!x)return false;x.focus();getSelection().selectAllChildren(x);return true})()`)
+    await patient(`field "${label}"`, `(()=>{const x=${label === 'search' ? `document.querySelector('.search .line')` : FIND(label)};if(!x)return false;x.focus();if(x.isContentEditable)getSelection().selectAllChildren(x);else x.select();return true})()`)
     for (const c of value) await call('Input.dispatchKeyEvent', { type: 'char', text: c })
   }
   const text = () => js('document.body.innerText')

@@ -1,7 +1,7 @@
 import { CannotOpen } from '../crypto.ts'
 import { weak } from '../password.ts'
 import { hasVault, openVault, saveVault } from '../vault.ts'
-import { button, confirmBox, dialog, h, many, num, size, toast } from './dom.ts'
+import { HERE, button, confirmBox, dialog, h, many, num, size, toast } from './dom.ts'
 import type { Session } from './login.ts'
 import { copyKey, explain, keyNote } from './login.ts'
 
@@ -62,7 +62,7 @@ export function settings(s: Session, act: { lock(): void, logout(): void, lockCh
   dialog('Settings', [
     part('Drive', h('p', {}, `${many(files.length, 'file')}, ${size(bytes)}`), h('div', { class: 'btns' }, check), health),
     part('Security', h('label', {}, h('span', {}, s.guest ? 'Log out by itself when not used' : 'Lock by itself when not used'), lock), more('Change Drive password', pwForm), more('New recovery key', keyForm)),
-    part('This PC', h('p', { class: 'soft' }, s.guest ? 'Nothing was saved on this PC. Always log out when you are done.' : 'After locking, only the password is needed. Logging out removes the login from this PC, and the QR code is needed to get in again.'),
+    part(`This ${HERE}`, h('p', { class: 'soft' }, s.guest ? `Nothing was saved on this ${HERE}. Always log out when you are done.` : `After locking, only the password is needed. Logging out removes the login from this ${HERE}, and you have to log in with Telegram again.`),
       h('div', { class: 'btns' }, s.guest ? '' : button('Lock now', 'lock', act.lock), button('Logout', 'logout', act.logout))),
   ], [], 'settings')
 }

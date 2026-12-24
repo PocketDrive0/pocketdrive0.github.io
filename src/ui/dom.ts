@@ -54,8 +54,8 @@ export const iconButton = (label: string, i: IconName, onclick: (e: MouseEvent) 
  * field, so it is left alone. (Measured in Edge and Chrome with real typing. Password fields are safe as well.)
  */
 export interface Line { el: HTMLElement, value: string, focus(): void, select(to?: number): void }
-export function line(label: string, opt: { value?: string, hint?: string, role?: string, numeric?: boolean, max?: number, onInput?: () => void, onEnter?: () => void } = {}): Line {
-  const el = h('div', { class: 'line', contenteditable: 'plaintext-only', role: opt.role ?? 'textbox', 'aria-label': label, 'data-hint': opt.hint, tabindex: 0, inputmode: opt.numeric ? 'numeric' : 'text', autocapitalize: 'off',
+export function line(label: string, opt: { value?: string, hint?: string, role?: string, keys?: 'numeric' | 'tel', max?: number, onInput?: () => void, onEnter?: () => void } = {}): Line {
+  const el = h('div', { class: 'line', contenteditable: 'plaintext-only', role: opt.role ?? 'textbox', 'aria-label': label, 'data-hint': opt.hint, tabindex: 0, inputmode: opt.keys ?? 'text', autocapitalize: 'off',
     onkeydown: (e: KeyboardEvent) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); if (opt.onEnter) opt.onEnter(); else el.closest('form')?.requestSubmit() } },
     oninput: () => {
       const t = el.textContent ?? '', clean = t.replace(/[\r\n]+/g, ' ').slice(0, opt.max ?? 255)
@@ -79,6 +79,10 @@ export function line(label: string, opt: { value?: string, hint?: string, role?:
     },
   }
 }
+
+/** What the person has in front of them, for the texts. */
+export const MOBILE = /Android|iPhone|iPad|Mobi/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1) // an iPad says it is a Mac
+export const HERE = MOBILE ? 'phone' : 'PC'
 
 // ---------- numbers and dates ----------
 export const num = (n: number, digits = 0) => n.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })

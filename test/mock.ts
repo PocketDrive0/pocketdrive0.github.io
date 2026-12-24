@@ -1,7 +1,7 @@
 // Browser side of the stand-in for Telegram (see fake.ts and server.mjs). Only in the automated test build, never in the real page.
 import type { connectTelegram, Note, Transport } from '../src/telegram.ts'
 import { tl } from '@mtcute/web'
-import { SessionEnded } from '../src/telegram.ts'
+import { phoneLogin, SessionEnded } from '../src/telegram.ts'
 
 let line: (up: boolean) => void = () => {}
 async function post(path: string, body?: BodyInit, signal?: AbortSignal) {
@@ -15,13 +15,18 @@ async function post(path: string, body?: BodyInit, signal?: AbortSignal) {
   }
   if (!r.ok) {
     const t = await r.text()
-    throw /^FLOOD_/.test(t) ? tl.RpcError.fromTl({ _: 'mt_rpc_error', errorCode: 420, errorMessage: t }) : new Error(t) // as the real library does
+    throw /^(FLOOD|PHONE|SESSION|PASSWORD|UPDATE)_/.test(t) ? tl.RpcError.fromTl({ _: 'mt_rpc_error', errorCode: /^FLOOD_/.test(t) ? 420 : 400, errorMessage: t }) : new Error(t) // as the real library does
   }
   return r
 }
 export const connectMock: typeof connectTelegram = async (login, ui) => {
   line = up => ui.onLine(up)
-  if (!login.session) ui.onQr('tg://login?token=mock')
+  if (!login.session && ui.phone) { // the real steps, only the other side is a stand-in
+    const ask = async (m: object) => (await post('tg', JSON.stringify(m))).json(), user = { _: 'user', id: 1, firstName: 'Test' }
+    await phoneLogin({ call: ask, checkPassword: async (p: object) => { await ask({ _: 'auth.checkPassword', ...p }); return user }, notifyLoggedIn: async () => user } as unknown as Parameters<typeof phoneLogin>[0], login, { ...ui, phone: ui.phone }, 3000)
+  } else if (!login.session) ui.onQr('tg://login?token=mock')
+  if (!login.session && !ui.phone) await post('scan', undefined, ui.signal)
+  if (!login.session) ui.onStatus('Looking for your drive...')
   const { exists, session } = await (await post('hello', JSON.stringify({ hash: login.apiHash, session: login.session, places: login.places }))).json() as { exists: boolean, session: string | null }
   if (!session) throw new SessionEnded()
   let ready = exists, last = Number(await (await post('last')).text()), sentAt = -1e9

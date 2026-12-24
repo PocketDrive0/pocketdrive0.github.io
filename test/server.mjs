@@ -43,6 +43,30 @@ export function serve(port, dist, net = {}, { github = process.env.GITHUB === '1
           sessions.add(s)
           return json({ exists: tg.exists, session: s })
         }
+        case 'scan': while (st.holdQr) await sleep(50); return r.end() // until somebody scans the QR code
+        case 'tg': { // login by phone number, as Telegram answers it
+          const m = JSON.parse(b), w = st.phone
+          w.log.push(m)
+          switch (m._) {
+            case 'auth.sendCode':
+              if (w.sendError) throw new Error(w.sendError)
+              if (m.phoneNumber !== w.number) throw new Error('PHONE_NUMBER_INVALID')
+              w.hash = randomBytes(8).toString('hex')
+              return json({ _: 'auth.sentCode', type: { _: w.type ?? 'auth.sentCodeTypeApp', length: 5 }, phoneCodeHash: w.hash })
+            case 'auth.signIn': {
+              await sleep(w.slow ?? 0)
+              const code = w.type === 'auth.sentCodeTypeEmailCode' ? m.emailVerification?.code : m.phoneCode
+              if (m.phoneCodeHash !== w.hash || w.expired) throw new Error('PHONE_CODE_EXPIRED')
+              if (code !== w.code) throw new Error('PHONE_CODE_INVALID')
+              if (w.nobody) return json({ _: 'auth.authorizationSignUpRequired' })
+              if (w.password) throw new Error('SESSION_PASSWORD_NEEDED')
+              return json({ _: 'auth.authorization' })
+            }
+            case 'auth.checkPassword': if (m.password !== w.password) throw new Error('PASSWORD_HASH_INVALID'); return json({})
+            case 'auth.cancelCode': w.cancelled = (w.cancelled ?? 0) + 1; return json(true)
+            default: throw new Error('unknown request')
+          }
+        }
         case 'logout': sessions.delete(b.toString()); return r.end()
         case 'prepare': tg.exists = true; return r.end()
         case 'part': tg.putPart(g('f'), n('i'), n('t'), g('big') === 'true', new Uint8Array(b)); await sleep(st.net.latency()); return r.end('1')
