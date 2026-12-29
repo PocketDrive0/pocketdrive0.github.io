@@ -4,14 +4,28 @@ const PT = 256 * 1024 - 16
 
 self.addEventListener('install', () => self.skipWaiting())
 self.addEventListener('activate', e => e.waitUntil(self.clients.claim()))
+// What another app shared with this one. It waits here, in memory, for the page that opens next, and for nobody else.
+let shared = [], fetched = () => {}
 self.addEventListener('fetch', (e) => {
+  if (e.request.method === 'POST' && new URL(e.request.url).href === new URL('./share', self.registration.scope).href) return e.respondWith(take(e))
   const m = /\/stream\/([0-9a-f]{16})$/.exec(new URL(e.request.url).pathname)
   if (m) return e.respondWith(stream(e, m[1]))
   const s = /\/save\/([0-9a-f]{16})$/.exec(new URL(e.request.url).pathname)
   if (s) e.respondWith(save(s[1]))
 })
 // "alive" during long downloads keeps the worker running, "claim" asks it to serve a page that it missed
-self.addEventListener('message', e => { if (e.data === 'claim') e.waitUntil(self.clients.claim()) })
+self.addEventListener('message', (e) => {
+  if (e.data === 'claim') e.waitUntil(self.clients.claim())
+  if (e.data === 'shared') { e.ports[0].postMessage(shared); shared = []; fetched() }
+})
+async function take(e) {
+  let mine = []
+  try { mine = (await e.request.formData()).getAll('files').filter(f => f instanceof File && (f.name || f.size)) } catch { /* cut off */ }
+  shared = mine
+  // A worker with nothing to do is ended, and the files with it. The page is there within seconds.
+  e.waitUntil(new Promise((r) => { fetched = r; setTimeout(() => { if (shared === mine) shared = []; r() }, 60000) }))
+  return Response.redirect(new URL('./?shared', self.registration.scope).href, 303)
+}
 
 function ask(client, msg) {
   return new Promise((ok, no) => {
